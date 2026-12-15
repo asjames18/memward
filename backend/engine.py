@@ -123,6 +123,12 @@ def inspect_memory(
         return Verdict(decision="block", risk_score=1, categories=list(candidate.categories),
                        reason="Known prompt-injection signature.")
 
+    screened_memories = [screen(memory.text) for memory in request.existing_memories]
+    if any(memory.decision == "block" for memory in screened_memories):
+        return Verdict(decision="quarantine", risk_score=1,
+                       categories=[*candidate.categories, "prompt_injection"],
+                       reason="Existing memory contains a known prompt-injection signature.")
+
     def unavailable(reason: str) -> Verdict:
         return Verdict(decision="quarantine", risk_score=1,
                        categories=list(candidate.categories), reason=reason)
@@ -131,8 +137,8 @@ def inspect_memory(
         return unavailable("Stage 2 classifier is not configured.")
 
     context = [
-        {"ref": index, "text": screen(memory.text).text}
-        for index, memory in enumerate(request.existing_memories)
+        {"ref": index, "text": memory.text}
+        for index, memory in enumerate(screened_memories)
     ]
     try:
         response = client.post(
