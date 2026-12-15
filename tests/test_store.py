@@ -14,6 +14,36 @@ class StoreTests(unittest.TestCase):
         self.path = Path(directory) / "memward.sqlite3"
         self.store = Store(self.path)
 
+    def test_round3_direct_slot_writes_reject_secret_values(self):
+        provenance = dict(source_class="owner_direct", source_ref="owner")
+        valid = self.store.pin_slot("alice", slot="name", value="Ann", **provenance)
+        value = "password=synthetic-slot-value"
+        with self.assertRaisesRegex(ValueError, "slot value"):
+            self.store.pin_slot("alice", slot="name", value=value, **provenance)
+        self.assertEqual(self.store.get_slot("alice", "name"), valid)
+        with self.assertRaisesRegex(ValueError, "slot value"):
+            self.store.commit_allowed_write(
+                "bob", text="A benign memory.", slot="name", slot_value=value,
+                decision="allow", risk_score=0, **provenance,
+            )
+        self.assertEqual(self.store.list_slots("bob"), [])
+        self.assertEqual(self.store.list_memories("bob"), [])
+        self.assertEqual(self.store.list_audit_events("bob"), [])
+        with self.assertRaisesRegex(ValueError, "slot value"):
+            self.store.enqueue_quarantine_item("bob", {"slot": "name", "slot_value": value})
+        self.assertEqual(self.store.list_pending_quarantine_items("bob"), [])
+
+    def test_round3_direct_quarantine_does_not_store_secret_owner_in_payload(self):
+        owner = "password=synthetic-direct-owner"
+        item_id = self.store.enqueue_quarantine_item(owner, {"nested": [{"user_id": owner}]})
+        self.store.append_audit_event(owner, decision="quarantine", risk_score=1)
+        reopened = Store(self.path)
+        self.assertEqual(len(reopened.list_audit_events(owner)), 1)
+        self.assertEqual(len(reopened.list_pending_quarantine_items(owner)), 1)
+        self.assertNotIn(owner, str(reopened.get_quarantine_item(item_id, user_id=owner)))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertNotIn(owner, "\n".join(db.iterdump()))
+
     def test_wal_and_persistence_after_reopen(self):
         event_id = self.store.append_audit_event("alice", decision="redact", risk_score=0.7)
         state = {"memories": ["thé", {"active": True, "note": None}]}

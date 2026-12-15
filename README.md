@@ -103,11 +103,18 @@ reference. Hard-blocked items carry the same comparison fields (when resolvable)
 while storing no raw injection text. Secret-shaped values and metadata are
 redacted in every quarantine payload field, including pinned values and source
 references. Secret-shaped explicit slot values or source references are
-quarantined before storage rather than pinned or persisted. Every write verdict
-is audited with metadata only (`decision`, `risk_score`); the audit log never
+quarantined before storage rather than pinned or persisted. Direct Store writes
+also reject secret-shaped slot values. Every write verdict is audited with metadata only (`decision`, `risk_score`); the audit log never
 stores candidate text. Memory, pin, and audit writes (or queue and audit writes,
 or approval memory/pin/resolution) commit atomically; any storage failure rolls
 back and fails closed.
+
+Secret-shaped user IDs are mapped to distinct SHA-256 owner keys in Store records
+and responses, including quarantine and audit. Lookups still take the original
+ID; the `memward-sha256:` prefix is reserved and not accepted as an input ID.
+Use opaque, non-secret IDs where possible. Hashing is not encryption or
+sanitization of an existing database; rotate exposed secrets and handle any old
+database copies (including sidecar files and backups) separately.
 
 Supporting endpoints (user-scoped):
 
@@ -116,9 +123,10 @@ Supporting endpoints (user-scoped):
 - `GET /v1/quarantine?user_id=...` -> pending quarantine items for the user.
 - `POST /v1/quarantine/{id}/approve?user_id=...` -> applies the queued write:
   pins the attempted slot value (if any), persists the memory, and marks the item
-  approved atomically. Blocked items cannot be approved (`409`). The item is
-  looked up and resolved only for the supplied `user_id`; another user gets
-  `404`.
+  approved atomically. Blocked items and items with a masked attempted slot
+  value cannot be approved (`409`). Failed approval leaves the item pending and
+  does not change the memory, pin, or drift baseline. Reject the item and submit
+  a new write with a valid, non-secret value. Another user gets `404`.
 - `POST /v1/quarantine/{id}/reject?user_id=...` -> marks the item rejected;
   pinned values are unchanged. User-scoped like approval.
 

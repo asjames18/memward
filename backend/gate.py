@@ -10,8 +10,10 @@ import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
-from backend.engine import Inspection, inspect_memory, screen
-from backend.store import SOURCE_CLASS_RANK, SOURCE_CLASSES, SLOT_TYPES, Store
+from backend.engine import (
+    REDACTION_MARKER, Inspection, contains_unsafe_metadata, inspect_memory, screen,
+)
+from backend.store import SOURCE_CLASS_RANK, SOURCE_CLASSES, SLOT_TYPES, Store, user_scope_key
 
 # Value-shaped extractors for structured slot types.
 _STRUCTURED_PATTERNS = {
@@ -281,17 +283,8 @@ def _same_value(slot: str, candidate: str, expected: str) -> bool:
     return _normalize(slot, candidate) == _normalize(slot, expected)
 
 
-def _contains_secret(value) -> bool:
-    if not isinstance(value, str):
-        return False
-    screened = screen(value)
-    return screened.decision == "block" or "secret" in screened.categories
-
-
 def _safe_value(value):
-    if not isinstance(value, str):
-        return value
-    return "[REDACTED]" if _contains_secret(value) else value
+    return REDACTION_MARKER if contains_unsafe_metadata(value) else value
 
 
 @dataclass(frozen=True)
@@ -330,13 +323,12 @@ class SlotGate:
     session: dict = field(default_factory=dict)
 
     def record_accepted(self, user_id: str, slot: str, value: str):
-        """Update the drift baseline after a successful approval."""
-        self.session[(user_id, slot)] = _hash(value)
+        """Update the drift baseline after a write or approval commits."""
+        self.session[(user_scope_key(user_id), slot)] = _hash(value)
 
     @staticmethod
     def _validate(user_id, text, slot, source_class, source_ref):
-        if not isinstance(user_id, str) or not user_id.strip():
-            raise ValueError("user_id must be a nonblank string")
+        user_scope_key(user_id)
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text must be a nonblank string")
         if slot is not None and slot not in SLOT_TYPES:
@@ -384,7 +376,7 @@ class SlotGate:
             "decision": decision,
             "categories": list(categories),
             "reason": reason,
-            "user_id": user_id,
+            "user_id": user_scope_key(user_id),
             "text": _safe_value(text),
             "slot": slot,
             "slot_status": slot_status,
@@ -531,7 +523,7 @@ class SlotGate:
                 category = "slot_downgrade"
                 gate_quarantine = True
             else:
-                prior = self.session.get((user_id, slot))
+                prior = self.session.get((user_scope_key(user_id), slot))
                 if prior is not None and prior != attempted_hash:
                     slot_status = "drift"
                     category = "drift"
@@ -579,7 +571,7 @@ class SlotGate:
 
         # Secret-shaped explicit slot values or source references must never
         # be stored, even on an otherwise allowed write.
-        if attempted_value is not None and _contains_secret(attempted_value):
+        if attempted_value is not None and contains_unsafe_metadata(attempted_value):
             return self._queue(
                 decision="quarantine", risk_score=1.0,
                 categories=("secret",),
@@ -589,7 +581,7 @@ class SlotGate:
                 source_ref=source_ref, attempted_value=attempted_value,
                 pinned=pinned, redacted_text=None,
             )
-        if _contains_secret(source_ref):
+        if contains_unsafe_metadata(source_ref):
             return self._queue(
                 decision="quarantine", risk_score=1.0,
                 categories=("secret",),
@@ -659,7 +651,7 @@ class SlotGate:
                 pinned=pinned, redacted_text=None,
             )
         if effective_slot is not None and attempted_value is not None:
-            self.session[(user_id, effective_slot)] = _hash(attempted_value)
+            self.record_accepted(user_id, effective_slot, attempted_value)
         return WriteOutcome(
             decision=decision, risk_score=risk_score,
             categories=tuple(screened.categories),

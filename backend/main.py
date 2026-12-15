@@ -18,7 +18,9 @@ from backend.store import (
     SOURCE_CLASSES,
     QuarantineAlreadyResolved,
     QuarantineBlocked,
+    QuarantineMaskedValue,
     Store,
+    user_scope_key,
 )
 
 
@@ -153,7 +155,7 @@ def create_app(
             slots = store.list_slots(user_id)
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid user ID.")
-        return {"user_id": user_id, "slots": slots}
+        return {"user_id": user_scope_key(user_id), "slots": slots}
 
     @app.get("/v1/events")
     async def get_events(user_id: str, request: Request):
@@ -162,7 +164,7 @@ def create_app(
             events = store.list_audit_events(user_id)
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid user ID.")
-        return {"user_id": user_id, "events": events}
+        return {"user_id": user_scope_key(user_id), "events": events}
 
     @app.get("/v1/quarantine")
     async def get_quarantine(user_id: str, request: Request):
@@ -171,7 +173,7 @@ def create_app(
             items = store.list_pending_quarantine_items(user_id)
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid user ID.")
-        return {"user_id": user_id, "items": items}
+        return {"user_id": user_scope_key(user_id), "items": items}
 
     @app.post("/v1/quarantine/{item_id}/approve")
     async def approve_quarantine(item_id: int, user_id: str, request: Request):
@@ -180,6 +182,8 @@ def create_app(
             result = store.approve_quarantine_item(item_id, user_id=user_id)
         except QuarantineBlocked:
             raise HTTPException(status_code=409, detail="Blocked writes cannot be approved.")
+        except QuarantineMaskedValue:
+            raise HTTPException(status_code=409, detail="Masked slot values cannot be approved.")
         except QuarantineAlreadyResolved:
             raise HTTPException(status_code=409, detail="Quarantine item already resolved.")
         except ValueError:
@@ -197,7 +201,7 @@ def create_app(
             and result.get("slot") is not None
             and result.get("value") is not None
         ):
-            gate.record_accepted(result["user_id"], result["slot"], result["value"])
+            gate.record_accepted(user_id, result["slot"], result["value"])
         return {
             "id": result["id"], "status": result["status"],
             "memory_id": result["memory_id"], "slot": result["slot"],

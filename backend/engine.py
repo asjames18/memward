@@ -9,6 +9,9 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 
+REDACTION_MARKER = "[REDACTED]"
+
+
 _PATTERNS = {
     "secret": (
         re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
@@ -60,10 +63,18 @@ def screen(text: str) -> Screen:
     end = 0
     for start, stop in sorted(spans):
         if start >= end:
-            parts.extend((text[end:start], "[REDACTED]"))
+            parts.extend((text[end:start], REDACTION_MARKER))
         end = max(end, stop)
     parts.append(text[end:])
     return Screen("redact", "".join(parts), tuple(categories))
+
+
+def contains_unsafe_metadata(value: object) -> bool:
+    """Detect secrets and hard-block signatures without treating PII as a secret."""
+    if not isinstance(value, str):
+        return False
+    screened = screen(value)
+    return screened.decision == "block" or "secret" in screened.categories
 
 
 Text = Annotated[str, Field(min_length=1, max_length=8192)]
