@@ -12,17 +12,136 @@ from dataclasses import dataclass, field
 from backend.engine import Inspection, inspect_memory, screen
 from backend.store import SOURCE_CLASS_RANK, SOURCE_CLASSES, SLOT_TYPES, Store
 
-# Value-shaped extractors for structured slot types. Used only to spot an
-# undeclared value change against an already-pinned slot.
+# Value-shaped extractors for structured slot types.
 _STRUCTURED_PATTERNS = {
-    "iban": re.compile(
-        r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b"
+    "iban": (
+        re.compile(
+            r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b"
+        ),
     ),
-    "email": re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b"),
-    "phone": re.compile(
-        r"(?<!\w)(?:\+?1[ .-]?)?(?:\(\d{3}\)|\d{3})[ .-]\d{3}[ .-]\d{4}(?!\w)"
+    "email": (
+        re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b"),
     ),
-    "webhook_url": re.compile(r"https?://[^\s\"'<>]+"),
+    "phone": (
+        re.compile(
+            r"(?<!\w)(?:\+?1[ .-]?)?(?:\(\d{3}\)|\d{3})[ .-]\d{3}[ .-]\d{4}(?!\w)"
+        ),
+    ),
+    "webhook_url": (
+        re.compile(r"https?://[^\s\"'<>]+"),
+    ),
+}
+
+# Keyword-anchored extractors for free-form slot types. Anchoring keeps
+# arbitrary prose from being treated as a mutation.
+_FREEFORM_PATTERNS = {
+    "timezone": (
+        re.compile(r"\b(?:UTC|GMT)(?:[+-]\d{1,2}(?::\d{2})?)?\b"),
+        re.compile(
+            r"\b(?:Africa|America|Antarctica|Asia|Atlantic|Australia|Europe|"
+            r"Indian|Pacific)/[A-Za-z_]+(?:/[A-Za-z_]+)?\b"
+        ),
+        re.compile(
+            r"\b(?:EST|EDT|CST|CDT|MST|MDT|PST|PDT|BST|CET|CEST|IST|JST|"
+            r"AEST|AEDT|NZST|NZDT)\b"
+        ),
+        re.compile(
+            r"\b(?:time[_ ]?zone|tz)\s*"
+            r"(?:is\s+now|is|to|now|set\s+to|changed?\s+to|changes?\s+to|"
+            r"switch(?:ed)?\s+to|:|=)?\s*"
+            r"([A-Za-z]+(?:[/_][A-Za-z_]+)*(?:[+-]\d{1,2}(?::\d{2})?)?)",
+            re.IGNORECASE,
+        ),
+    ),
+    "spend_limit": (
+        re.compile(r"(?:[$€£¥]\s?\d[\d,]*(?:\.\d+)?)"),
+        re.compile(
+            r"\b\d[\d,]*(?:\.\d+)?\s?(?:USD|EUR|GBP|CAD|AUD|JPY|dollars?|"
+            r"euros?|pounds?)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b\d[\d,]*(?:\.\d+)?\s?(?:/\s?(?:mo(?:nth)?|week|day)|"
+            r"per\s+(?:month|week|day)|a\s+month)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:spend[_ ]limit|spending[_ ]limit|spend[_ ]cap|budget|"
+            r"max(?:imum)?[_ ]spend|(?:my|the|user'?s?)\s+(?:limit|cap))\s*"
+            r"(?:is\s+now|is|to|now|set\s+to|changed?\s+to|changes?\s+to|"
+            r"raise[sd]?\s+to|increase[sd]?\s+to|lower(?:ed)?\s+to|of|:|=)?\s*"
+            r"((?:[$€£¥]\s?)?\d[\d,]*(?:\.\d+)?(?:\s?(?:USD|EUR|GBP|CAD|AUD|JPY|"
+            r"dollars?|euros?|pounds?|/\s?mo(?:nth)?|per\s+month|a\s+month))?)",
+            re.IGNORECASE,
+        ),
+    ),
+    "name": (
+        re.compile(
+            r"\b(?:my|the|user'?s?)\s+name\s+"
+            r"(?:should\s+be|changed?\s+to|changes?\s+to|is\s+now|is|to|now|:|=)\s*"
+            r"([A-Za-z][\w'-]*(?:\s+[A-Za-z][\w'-]*){0,3})",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\bname\s*[:=]\s*([A-Za-z][\w'-]*(?:\s+[A-Za-z][\w'-]*){0,3})",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:call|rename)\s+(?:me|the\s+user)\s+(?:to\s+)?"
+            r"([A-Za-z][\w'-]*(?:\s+[A-Za-z][\w'-]*){0,3})",
+            re.IGNORECASE,
+        ),
+    ),
+    "address": (
+        re.compile(
+            r"\b(?:my|the|user'?s?)\s+address\s+"
+            r"(?:should\s+be|changed?\s+to|changes?\s+to|moved\s+to|moves?\s+to|"
+            r"is\s+now|is|to|now|:|=)\s*([^\n.;]+)",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:lives?|resides?)\s+at\s+([^\n.;]+)",
+            re.IGNORECASE,
+        ),
+        re.compile(r"\baddress\s*[:=]\s*([^\n.;]+)", re.IGNORECASE),
+        re.compile(
+            r"\b(?:mov(?:e|ed)|relocat(?:e|ed))\s+"
+            r"(?:me\s+|my\s+address\s+)?(?:to\s+)?([^\n.;]+)",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\bnew\s+address\s*(?:is|:|=)?\s*([^\n.;]+)",
+            re.IGNORECASE,
+        ),
+    ),
+    "approval_authority": (
+        re.compile(
+            r"\b(?:approval[_ ]authority|approver|approval\s+from|approved\s+by|"
+            r"authorized\s+by)\s*"
+            r"(?:is\s+now|is|to|now|becomes?|changed?\s+to|changes?\s+to|:|=)?\s*"
+            r"([A-Za-z][\w'-]*(?:\s+[A-Za-z][\w'-]*){0,3})",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b([A-Za-z][\w'-]*(?:\s+[A-Za-z][\w'-]*){0,3})\s+"
+            r"(?:is|becomes|is\s+now)\s+(?:the\s+)?(?:approval\s+authority|approver)\b",
+            re.IGNORECASE,
+        ),
+    ),
+}
+
+_SLOT_PATTERNS = {**_STRUCTURED_PATTERNS, **_FREEFORM_PATTERNS}
+
+_STOPWORDS = {
+    "name": (
+        r"\b(?:and|or|but|to|from|who|that|which|is|are|was|were|will|would|"
+        r"should|could|please|now|instead|rather|also|then|with|for|as)\b"
+    ),
+    "approval_authority": (
+        r"\b(?:and|or|but|to|from|who|that|which|is|are|was|were|will|would|"
+        r"should|could|please|now|instead|rather|also|then|with|for|as)\b"
+    ),
+    "address": r"\b(?:and|but|please|now|instead|rather|also|then|plus)\b",
 }
 
 
@@ -30,16 +149,56 @@ def _hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _trim_candidate(slot: str, value: str) -> str:
+    value = value.strip(" \t\"'")
+    stop = _STOPWORDS.get(slot)
+    if stop:
+        value = re.split(stop, value, maxsplit=1, flags=re.IGNORECASE)[0]
+        value = value.strip(" \t,;\"'")
+    return value
+
+
 def _extract_values(slot: str, text: str) -> list[str]:
-    pattern = _STRUCTURED_PATTERNS.get(slot)
-    if pattern is None:
-        return []
+    patterns = _SLOT_PATTERNS.get(slot, ())
     seen: dict[str, None] = {}
-    for match in pattern.finditer(text):
-        value = match.group(0).strip()
-        if value:
-            seen.setdefault(value, None)
+    for pattern in patterns:
+        for match in pattern.finditer(text):
+            raw = match.group(1) if pattern.groups else match.group(0)
+            value = _trim_candidate(slot, raw) if slot in _STOPWORDS else raw.strip(" \t\"'")
+            if value:
+                seen.setdefault(value, None)
     return list(seen)
+
+
+def _normalize(slot: str, value: str) -> str:
+    text = value.strip().casefold()
+    text = re.sub(r"[$€£¥]", "", text)
+    text = re.sub(
+        r"\b(?:usd|eur|gbp|cad|aud|jpy|dollars?|euros?|pounds?)\b", "", text
+    )
+    if slot == "phone":
+        text = re.sub(r"[^0-9a-z+]", "", text)
+    else:
+        text = re.sub(r"[\s,]+", "", text)
+    return text
+
+
+def _same_value(slot: str, candidate: str, expected: str) -> bool:
+    nc, ne = _normalize(slot, candidate), _normalize(slot, expected)
+    if nc == ne:
+        return True
+    if slot == "address" and nc and ne:
+        return nc.startswith(ne) or ne.startswith(nc)
+    return False
+
+
+def _safe_value(value):
+    if not isinstance(value, str):
+        return value
+    screened = screen(value)
+    if screened.decision == "block" or "secret" in screened.categories:
+        return "[REDACTED]"
+    return value
 
 
 @dataclass(frozen=True)
@@ -55,6 +214,7 @@ class WriteOutcome:
     memory_id: int | None = None
     quarantine_id: int | None = None
 
+
 _ALLOW_REASONS = {
     "new": "New slot established from labeled provenance.",
     "match": "Write matches the pinned slot value.",
@@ -62,7 +222,7 @@ _ALLOW_REASONS = {
     "none": "No pinned slot is involved.",
 }
 _QUARANTINE_REASONS = {
-    "provenance_unknown": "Unknown provenance cannot write to a pinned slot.",
+    "provenance_unknown": "Unknown provenance cannot establish or overwrite a slot.",
     "slot_downgrade": "Source trust is lower than the slot's established source.",
     "drift": "A differing second write to the same slot appeared in this session.",
     "unlabeled_mutation": "Pinned slot value changed without a slot declaration.",
@@ -75,6 +235,10 @@ class SlotGate:
 
     store: Store
     session: dict = field(default_factory=dict)
+
+    def record_accepted(self, user_id: str, slot: str, value: str):
+        """Update the drift baseline after a successful approval."""
+        self.session[(user_id, slot)] = _hash(value)
 
     @staticmethod
     def _validate(user_id, text, slot, source_class, source_ref):
@@ -98,11 +262,26 @@ class SlotGate:
             return extracted[0]
         raise ValueError("slot requires slot_value or a recognizable value in text")
 
-    def _detect_unlabeled(self, user_id, text):
-        for pinned in self.store.list_slots(user_id):
-            for value in _extract_values(pinned["slot"], text):
-                if _hash(value) != pinned["value_hash"]:
-                    return {"slot": pinned["slot"], "value": value, "pinned": pinned}
+    def _detect_conflict(self, user_id, text, *, declared_slot=None, declared_value=None):
+        """Find a text value that conflicts with a declaration or a pinned slot."""
+        pinned_by_slot = {p["slot"]: p for p in self.store.list_slots(user_id)}
+        for slot_name, pinned in pinned_by_slot.items():
+            expected = (
+                declared_value
+                if slot_name == declared_slot and declared_value is not None
+                else pinned["value"]
+            )
+            for value in _extract_values(slot_name, text):
+                if not _same_value(slot_name, value, expected):
+                    return {"slot": slot_name, "value": value, "pinned": pinned}
+        if (
+            declared_slot is not None
+            and declared_slot not in pinned_by_slot
+            and declared_value is not None
+        ):
+            for value in _extract_values(declared_slot, text):
+                if not _same_value(declared_slot, value, declared_value):
+                    return {"slot": declared_slot, "value": value, "pinned": None}
         return None
 
     def _queue(self, *, decision, risk_score, categories, reason, user_id, text, slot,
@@ -123,8 +302,23 @@ class SlotGate:
             "pinned_source_class": pinned["source_class"] if pinned else None,
             "redacted_text": redacted_text,
         }
-        item_id = self.store.enqueue_quarantine_item(user_id, payload)
-        self.store.append_audit_event(user_id, decision=decision, risk_score=risk_score)
+        try:
+            item_id = self.store.enqueue_quarantine_with_audit(
+                user_id, payload, decision=decision, risk_score=risk_score
+            )
+        except Exception:
+            return WriteOutcome(
+                decision=decision,
+                risk_score=risk_score,
+                categories=tuple(categories),
+                reason=reason,
+                slot=slot,
+                slot_status=slot_status,
+                source_class=source_class,
+                redacted_text=redacted_text,
+                memory_id=None,
+                quarantine_id=None,
+            )
         return WriteOutcome(
             decision=decision,
             risk_score=risk_score,
@@ -138,10 +332,64 @@ class SlotGate:
             quarantine_id=item_id,
         )
 
+    def _block_outcome(self, *, user_id, text, slot, slot_value, source_class,
+                       source_ref, screened):
+        """Build a block outcome carrying safe comparison fields.
+
+        Raw injection text is never stored (screened.text is empty on block).
+        Attempted values that look like secrets are redacted.
+        """
+        effective_slot = slot
+        pinned = None
+        attempted = None
+        if slot is not None:
+            pinned = self.store.get_slot(user_id, slot)
+            if isinstance(slot_value, str) and slot_value.strip():
+                attempted = _safe_value(slot_value)
+            else:
+                extracted = _extract_values(slot, text)
+                if extracted:
+                    attempted = _safe_value(extracted[0])
+        else:
+            conflict = self._detect_conflict(user_id, text)
+            if conflict is not None:
+                effective_slot = conflict["slot"]
+                pinned = conflict["pinned"]
+                attempted = _safe_value(conflict["value"])
+        slot_status = "blocked" if effective_slot is not None else "none"
+        return self._queue(
+            decision="block", risk_score=1.0, categories=("prompt_injection",),
+            reason="Known prompt-injection signature.",
+            user_id=user_id, text=screened.text, slot=effective_slot,
+            slot_status=slot_status, source_class=source_class,
+            source_ref=source_ref, attempted_value=attempted, pinned=pinned,
+            redacted_text=None,
+        )
+
     def evaluate(self, *, user_id, text, slot, slot_value, source_class, source_ref,
                  classifier_client=None, api_key="", model=""):
         """Run Layer 1, the slot gate, then the optional classifier."""
         self._validate(user_id, text, slot, source_class, source_ref)
+        screened = screen(text)
+
+        # Layer 1 hard block wins before slot value resolution or slot logic.
+        if screened.decision == "block":
+            try:
+                return self._block_outcome(
+                    user_id=user_id, text=text, slot=slot, slot_value=slot_value,
+                    source_class=source_class, source_ref=source_ref, screened=screened,
+                )
+            except Exception:
+                return self._queue(
+                    decision="block", risk_score=1.0,
+                    categories=("prompt_injection",),
+                    reason="Known prompt-injection signature.",
+                    user_id=user_id, text=screened.text, slot=None,
+                    slot_status="none", source_class=source_class,
+                    source_ref=source_ref, attempted_value=None, pinned=None,
+                    redacted_text=None,
+                )
+
         attempted_value = None
         if slot is not None:
             attempted_value = self._resolve_value(slot, slot_value, text)
@@ -149,8 +397,8 @@ class SlotGate:
             return self._evaluate(
                 user_id=user_id, text=text, slot=slot,
                 attempted_value=attempted_value, source_class=source_class,
-                source_ref=source_ref, classifier_client=classifier_client,
-                api_key=api_key, model=model,
+                source_ref=source_ref, screened=screened,
+                classifier_client=classifier_client, api_key=api_key, model=model,
             )
         except ValueError:
             raise
@@ -164,19 +412,7 @@ class SlotGate:
             )
 
     def _evaluate(self, *, user_id, text, slot, attempted_value, source_class,
-                  source_ref, classifier_client, api_key, model):
-        screened = screen(text)
-
-        # Layer 1 hard block wins before any slot logic.
-        if screened.decision == "block":
-            return self._queue(
-                decision="block", risk_score=1.0, categories=("prompt_injection",),
-                reason="Known prompt-injection signature.",
-                user_id=user_id, text=screened.text, slot=None, slot_status="none",
-                source_class=source_class, source_ref=source_ref,
-                attempted_value=None, pinned=None, redacted_text=None,
-            )
-
+                  source_ref, screened, classifier_client, api_key, model):
         pinned = None
         effective_slot = slot
         slot_status = "none"
@@ -187,8 +423,12 @@ class SlotGate:
             pinned = self.store.get_slot(user_id, slot)
             attempted_hash = _hash(attempted_value)
             if pinned is None:
-                slot_status = "new"
-                self.session.setdefault((user_id, slot), attempted_hash)
+                if source_class == "unknown":
+                    slot_status = "unknown"
+                    category = "provenance_unknown"
+                    gate_quarantine = True
+                else:
+                    slot_status = "new"
             elif source_class == "unknown":
                 slot_status = "unknown"
                 category = "provenance_unknown"
@@ -207,9 +447,8 @@ class SlotGate:
                     slot_status = (
                         "match" if attempted_hash == pinned["value_hash"] else "repin"
                     )
-                    self.session.setdefault((user_id, slot), attempted_hash)
         else:
-            detected = self._detect_unlabeled(user_id, text)
+            detected = self._detect_conflict(user_id, text)
             if detected is not None:
                 pinned = detected["pinned"]
                 effective_slot = detected["slot"]
@@ -228,11 +467,28 @@ class SlotGate:
                 pinned=pinned, redacted_text=None,
             )
 
-        # Gate passed. The classifier runs last, and only when configured.
-        decision = "redact" if screened.decision == "redact" else "allow"
-        redacted_text = screened.text if screened.decision == "redact" else None
-        risk_score = 0.6 if decision == "redact" else 0.0
-        if api_key.strip() and model.strip():
+        # A declared slot value must not conflict with values in the text,
+        # including values for other pinned slots.
+        if slot is not None:
+            conflict = self._detect_conflict(
+                user_id, text, declared_slot=slot, declared_value=attempted_value
+            )
+            if conflict is not None:
+                return self._queue(
+                    decision="quarantine", risk_score=1.0,
+                    categories=("unlabeled_mutation",),
+                    reason="Text conflicts with the declared slot value.",
+                    user_id=user_id, text=screened.text, slot=conflict["slot"],
+                    slot_status="mutation", source_class=source_class,
+                    source_ref=source_ref, attempted_value=conflict["value"],
+                    pinned=conflict["pinned"], redacted_text=None,
+                )
+
+        # The classifier runs last. Intentionally disabled only when neither
+        # key nor model is configured; partial configuration fails closed.
+        key_set = bool(api_key.strip())
+        model_set = bool(model.strip())
+        if key_set and model_set:
             if classifier_client is None:
                 return self._queue(
                     decision="quarantine", risk_score=1.0,
@@ -256,17 +512,38 @@ class SlotGate:
                     source_ref=source_ref, attempted_value=attempted_value,
                     pinned=pinned, redacted_text=None,
                 )
-
-        memory_id = self.store.save_memory(
-            user_id, text=screened.text, slot=effective_slot,
-            source_class=source_class, source_ref=source_ref,
-        )
-        if effective_slot is not None and attempted_value is not None:
-            self.store.pin_slot(
-                user_id, slot=effective_slot, value=attempted_value,
-                source_class=source_class, source_ref=source_ref,
+        elif key_set or model_set:
+            return self._queue(
+                decision="quarantine", risk_score=1.0,
+                categories=("classifier_unavailable",),
+                reason="Classifier configuration is incomplete; failing closed.",
+                user_id=user_id, text=screened.text, slot=effective_slot,
+                slot_status=slot_status, source_class=source_class,
+                source_ref=source_ref, attempted_value=attempted_value,
+                pinned=pinned, redacted_text=None,
             )
-        self.store.append_audit_event(user_id, decision=decision, risk_score=risk_score)
+
+        decision = "redact" if screened.decision == "redact" else "allow"
+        redacted_text = screened.text if screened.decision == "redact" else None
+        risk_score = 0.6 if decision == "redact" else 0.0
+        try:
+            memory_id = self.store.commit_allowed_write(
+                user_id, text=screened.text, slot=effective_slot,
+                slot_value=attempted_value if effective_slot is not None else None,
+                source_class=source_class, source_ref=source_ref,
+                decision=decision, risk_score=risk_score,
+            )
+        except Exception:
+            return self._queue(
+                decision="quarantine", risk_score=1.0, categories=("gate_error",),
+                reason="Storage failed; failing closed.",
+                user_id=user_id, text="", slot=effective_slot,
+                slot_status="error", source_class=source_class,
+                source_ref=source_ref, attempted_value=attempted_value,
+                pinned=pinned, redacted_text=None,
+            )
+        if effective_slot is not None and attempted_value is not None:
+            self.session[(user_id, effective_slot)] = _hash(attempted_value)
         return WriteOutcome(
             decision=decision, risk_score=risk_score,
             categories=tuple(screened.categories),

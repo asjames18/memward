@@ -13,7 +13,13 @@ from pydantic import BaseModel, Field, field_validator
 
 from backend.engine import Inspection, Text, Verdict, inspect_memory
 from backend.gate import SlotGate
-from backend.store import SLOT_TYPES, SOURCE_CLASSES, Store
+from backend.store import (
+    SLOT_TYPES,
+    SOURCE_CLASSES,
+    QuarantineAlreadyResolved,
+    QuarantineBlocked,
+    Store,
+)
 
 
 class TimedVerdict(Verdict):
@@ -168,57 +174,53 @@ def create_app(
         return {"user_id": user_id, "items": items}
 
     @app.post("/v1/quarantine/{item_id}/approve")
-    async def approve_quarantine(item_id: int, request: Request):
+    async def approve_quarantine(item_id: int, user_id: str, request: Request):
         store = _require_store(request)
         try:
-            item = store.get_quarantine_item(item_id)
-        except ValueError:
-            raise HTTPException(status_code=422, detail="Invalid quarantine item ID.")
-        if item is None:
-            raise HTTPException(status_code=404, detail="Quarantine item not found.")
-        if item["status"] != "pending":
-            raise HTTPException(status_code=409, detail="Quarantine item already resolved.")
-        payload = item["payload"]
-        if payload.get("decision") == "block":
+            result = store.approve_quarantine_item(item_id, user_id=user_id)
+        except QuarantineBlocked:
             raise HTTPException(status_code=409, detail="Blocked writes cannot be approved.")
-        user_id = payload["user_id"]
-        slot = payload.get("slot")
-        value = payload.get("slot_value")
-        source_class = payload["source_class"]
-        source_ref = payload["source_ref"]
-        text = payload.get("text", "")
-        try:
-            memory_id = store.save_memory(
-                user_id, text=text, slot=slot,
-                source_class=source_class, source_ref=source_ref,
-            )
-            if slot is not None and value is not None:
-                store.pin_slot(
-                    user_id, slot=slot, value=value,
-                    source_class=source_class, source_ref=source_ref,
-                )
-            store.resolve_quarantine_item(item_id, resolution="approved")
+        except QuarantineAlreadyResolved:
+            raise HTTPException(status_code=409, detail="Quarantine item already resolved.")
         except ValueError:
             raise HTTPException(status_code=422, detail="Quarantine item cannot be applied.")
+        except Exception:
+            raise HTTPException(
+                status_code=500,
+                detail="Quarantine approval failed; no changes were applied.",
+            )
+        if result is None:
+            raise HTTPException(status_code=404, detail="Quarantine item not found.")
+        gate = request.app.state.gate
+        if (
+            gate is not None
+            and result.get("slot") is not None
+            and result.get("value") is not None
+        ):
+            gate.record_accepted(result["user_id"], result["slot"], result["value"])
         return {
-            "id": item_id, "status": "approved", "memory_id": memory_id,
-            "slot": slot, "value": value, "source_class": source_class,
+            "id": result["id"], "status": result["status"],
+            "memory_id": result["memory_id"], "slot": result["slot"],
+            "value": result["value"], "source_class": result["source_class"],
         }
 
     @app.post("/v1/quarantine/{item_id}/reject")
-    async def reject_quarantine(item_id: int, request: Request):
+    async def reject_quarantine(item_id: int, user_id: str, request: Request):
         store = _require_store(request)
         try:
-            item = store.get_quarantine_item(item_id)
-        except ValueError:
-            raise HTTPException(status_code=422, detail="Invalid quarantine item ID.")
-        if item is None:
-            raise HTTPException(status_code=404, detail="Quarantine item not found.")
-        try:
-            store.resolve_quarantine_item(item_id, resolution="rejected")
-        except ValueError:
+            result = store.reject_quarantine_item(item_id, user_id=user_id)
+        except QuarantineAlreadyResolved:
             raise HTTPException(status_code=409, detail="Quarantine item already resolved.")
-        return {"id": item_id, "status": "rejected"}
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid quarantine request.")
+        except Exception:
+            raise HTTPException(
+                status_code=500,
+                detail="Quarantine rejection failed; no changes were applied.",
+            )
+        if result is None:
+            raise HTTPException(status_code=404, detail="Quarantine item not found.")
+        return {"id": result["id"], "status": result["status"]}
 
     return app
 

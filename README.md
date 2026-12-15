@@ -28,8 +28,13 @@ return `503`.
 - December 15, 2026 — S2.1 provenance slots table built in a fresh Nexus Auto
   Codex session (Fireworks, model `auto`). No live classifier calls.
 - December 15, 2026 — S3 write path and deterministic slot-provenance gate built
-  in a fresh Nexus Auto Codex session (Fireworks, model `auto`). Classifier paths
-  were exercised with mocked HTTP transports only; no live provider calls.
+  in Nexus Auto Codex sessions (Fireworks, model `auto`). The handoff log records
+  session `01a27abb-327b-7d62-9e32-e2ad0e1f8093` for both S2.1 and the initial S3
+  work. No live provider calls.
+- December 15, 2026 — S3 corrections and regression tests built through Nexus
+  Auto (Fireworks, model `auto`); the session ID reported by the environment was
+  `01a27abb-327b-7d62-9e32-e2ad0e1f8093`. Classifier paths were exercised with
+  mocked HTTP transports only; no live provider calls.
 
 ## Try it
 
@@ -65,59 +70,73 @@ transport or request validation. `/health` is a liveness check, not a provider c
 ```
 
 `slot` and `slot_value` are optional. When `slot` is present, `slot_value` is
-used; otherwise the value is extracted from `text` for structured slot types.
-Unknown slot names, unknown source classes, blank fields, and a declared slot
-with no resolvable value are rejected with `422`.
+used; otherwise the value is extracted from `text` with the slot's deterministic
+extractor. Unknown slot names, unknown source classes, blank fields, and a
+non-blocking declared slot with no resolvable value are rejected with `422`. A
+known injection signature returns `block` before value resolution.
 
 The write runs in this order:
 
 1. **Layer 1 screen** (existing deterministic engine). A known injection
    signature returns `block` before any slot logic.
 2. **Layer 2 slot gate** (deterministic, no model). Rules, in precedence order:
-   - Unknown provenance to a pinned slot -> `quarantine`, category
-     `provenance_unknown`, `slot_status: "unknown"`.
+   - Unknown provenance to a pinned slot, or an attempt by `unknown` provenance
+     to establish a new pin -> `quarantine`, category `provenance_unknown`,
+     `slot_status: "unknown"`.
    - Lower-trust source than the pin -> `quarantine`, category `slot_downgrade`,
      `slot_status: "downgrade"`.
    - A differing second write to the same slot in the same session ->
      `quarantine`, category `drift`, `slot_status: "drift"`.
-   - Value change to a pinned slot without a slot declaration -> `quarantine`,
-     category `unlabeled_mutation`, `slot_status: "mutation"`.
-   - A new slot with labeled provenance (`slot_status: "new"`), a matching write
-     (`"match"`), or an equal/higher-trust re-pin (`"repin"`) takes the allow
-     path. Writes with no pinned slot involved have `slot_status: "none"`.
-3. **Classifier** (existing Fireworks Stage 2), only when `FIREWORKS_API_KEY`
-   and `FIREWORKS_MODEL` are configured and the slot gate has not already
-   quarantined. A configured classifier that errors or returns invalid output
-   quarantines.
+   - Value change to a pinned slot of any of the nine types without a slot
+     declaration -> `quarantine`, category `unlabeled_mutation`,
+     `slot_status: "mutation"`. A declared slot value that conflicts with another
+     value in `text` (for that slot or another pinned slot) is also quarantined as
+     `unlabeled_mutation`.
+   - A new slot with labeled (non-`unknown`) provenance (`slot_status: "new"`),
+     a matching write (`"match"`), or an equal/higher-trust re-pin (`"repin"`)
+     takes the allow path. Writes with no pinned slot involved have
+     `slot_status: "none"`.
+3. **Classifier** (existing Fireworks Stage 2), only when both
+   `FIREWORKS_API_KEY` and `FIREWORKS_MODEL` are configured and the slot gate has
+   not already quarantined. Partial configuration (only one set), a timeout, a
+   provider failure, or an invalid verdict quarantines.
 
 The response adds `slot`, `slot_status`, and `source_class` to the verdict, plus
 `memory_id` (persisted write) or `quarantine_id` (queued item). Only `allow` and
 `redact` persist to the `memories` table (`redact` persists `redacted_text`).
 `quarantine` and `block` are saved to the quarantine queue with the pinned value,
-pinned source class, attempted value, and attempted source class. Every write
-verdict is audited with metadata only (`decision`, `risk_score`); the audit log
-never stores candidate text.
+pinned source class, attempted value, and attempted source class. Hard-blocked
+items carry the same comparison fields (when resolvable) while storing no raw
+injection text, and attempted values that look like secrets are redacted. Every
+write verdict is audited with metadata only (`decision`, `risk_score`); the audit
+log never stores candidate text. Memory, pin, and audit writes (or queue and
+audit writes, or approval memory/pin/resolution) commit atomically; any storage
+failure rolls back and fails closed.
 
 Supporting endpoints (user-scoped):
 
 - `GET /v1/slots/{user_id}` -> pinned slots for the user.
 - `GET /v1/events?user_id=...` -> audit metadata for the user.
 - `GET /v1/quarantine?user_id=...` -> pending quarantine items for the user.
-- `POST /v1/quarantine/{id}/approve` -> applies the queued write: pins the
-  attempted slot value (if any) and persists the memory. Blocked items cannot be
-  approved (`409`).
-- `POST /v1/quarantine/{id}/reject` -> marks the item rejected; pinned values are
-  unchanged.
+- `POST /v1/quarantine/{id}/approve?user_id=...` -> applies the queued write:
+  pins the attempted slot value (if any), persists the memory, and marks the item
+  approved atomically. Blocked items cannot be approved (`409`). The item is
+  looked up and resolved only for the supplied `user_id`; another user gets
+  `404`.
+- `POST /v1/quarantine/{id}/reject?user_id=...` -> marks the item rejected;
+  pinned values are unchanged. User-scoped like approval.
 
 A **session** for drift detection is the lifetime of the server process: the gate
-keeps an in-memory first-write hash per `(user_id, slot)` and resets on restart.
-It is not a caller-supplied session token.
+keeps the last accepted value hash per `(user_id, slot)` and resets on restart.
+It is not a caller-supplied session token. Successful approvals update the
+baseline after persistence so repeated approved values are not stale drift.
 
-Limits: unlabeled-mutation detection extracts values only for `iban`, `email`,
-`phone`, and `webhook_url`; free-form slot types (`name`, `address`,
-`approval_authority`, `spend_limit`, `timezone`) are gated when the slot is
-declared, not by undeclared text extraction. There is no caller authentication,
-rate limiting, or request-body byte limit; user-ID scoping is not authentication.
+Limits: unlabeled-mutation detection is deterministic for all nine slot types.
+`iban`, `email`, `phone`, and `webhook_url` use value-shaped extractors;
+`name`, `address`, `approval_authority`, `spend_limit`, and `timezone` use
+keyword-anchored extractors, so arbitrary prose without a matching value or slot
+keyword is not treated as a mutation. There is no caller authentication, rate
+limiting, or request-body byte limit; user-ID scoping is not authentication.
 Bind locally rather than exposing this service.
 
 ## Live vs. mocked
@@ -131,8 +150,8 @@ Bind locally rather than exposing this service.
   JSON mode. Stage 2 sends screened candidate and context text to Fireworks and
   validates its structured verdict. Caller memory IDs stay local. On missing
   configuration, `/v1/inspect` quarantines; on the write path the classifier is
-  skipped when unconfigured and runs last when configured. Timeout, provider
-  failure, or invalid verdict always quarantines.
+  skipped only when neither key nor model is set. Partial configuration fails
+  closed. Timeout, provider failure, or invalid verdict always quarantines.
 - **Mocked in tests:** Stage 2 HTTP responses, including failure paths, and the
   write-path classifier. No live provider calls were made.
 - **Limits:** There is no caller authentication, rate limiting, or request-body
@@ -167,9 +186,9 @@ pending = store.list_pending_quarantine_items("user-42")
   Snapshots are immutable JSON copies; reads return `id` and `state` fields,
   or `None` if the ID is missing or belongs to another user. Pending items
   contain `id` and `payload` fields. Quarantine items also track `status`
-  (`pending`, `approved`, `rejected`); pending lists return only pending items.
-  Use JSON values with string object keys and finite numbers for state and
-  payloads.
+  (`pending`, `approved`, `rejected`); pending lists return only pending items,
+  and approval/rejection is scoped to the item owner. Use JSON values with string
+  object keys and finite numbers for state and payloads.
 - All operations are scoped to the supplied user ID. Use an opaque identifier,
   not candidate text or personal data. Scoping is not authentication.
   Auditing a verdict never stores text or enqueues anything; the write path

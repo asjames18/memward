@@ -1,4 +1,4 @@
-"""Opt-in, user-scoped SQLite storage. The HTTP app does not use it."""
+"""Opt-in, user-scoped SQLite storage. The HTTP write path uses it when configured."""
 
 import hashlib
 import json
@@ -33,12 +33,21 @@ _SLOT_TYPES_SQL = ", ".join(f"'{name}'" for name in SLOT_TYPES)
 _SOURCE_CLASSES_SQL = ", ".join(f"'{name}'" for name in SOURCE_CLASSES)
 
 
+class QuarantineBlocked(ValueError):
+    """Raised when a hard-blocked quarantine item is approved."""
+
+
+class QuarantineAlreadyResolved(ValueError):
+    """Raised when a quarantine item is no longer pending."""
+
+
 class Store:
     def __init__(self, path: str | PathLike[str]):
         raw_path = fspath(path)
         if raw_path in ("", ":memory:"):
             raise ValueError("Store requires an on-disk database path")
         self._path = Path(raw_path).absolute()
+        self._tx_db = None
         with self._connect() as db:
             if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                 raise RuntimeError("Could not enable SQLite WAL mode")
@@ -102,6 +111,32 @@ class Store:
             db.row_factory = sqlite3.Row
             yield db
 
+    @contextmanager
+    def _connection(self):
+        """Reuse the active transaction connection when one is open."""
+        if self._tx_db is not None:
+            yield self._tx_db
+            return
+        with self._connect() as db:
+            yield db
+
+    @contextmanager
+    def _transaction(self):
+        """Run several store calls atomically; roll back on any exception."""
+        db = sqlite3.connect(self._path)
+        db.row_factory = sqlite3.Row
+        previous = self._tx_db
+        self._tx_db = db
+        try:
+            yield
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            self._tx_db = previous
+            db.close()
+
     @staticmethod
     def _check_user_id(user_id: str):
         if not isinstance(user_id, str) or not user_id.strip():
@@ -134,7 +169,7 @@ class Store:
             raise ValueError("invalid audit decision")
         if type(risk_score) not in (int, float) or not 0 <= risk_score <= 1:
             raise ValueError("risk_score must be a number between 0 and 1")
-        with self._connect() as db:
+        with self._connection() as db:
             return db.execute(
                 "INSERT INTO audit_events (user_id, decision, risk_score) VALUES (?, ?, ?)",
                 (user_id, decision, risk_score),
@@ -142,7 +177,7 @@ class Store:
 
     def list_audit_events(self, user_id: str) -> list[dict]:
         self._check_user_id(user_id)
-        with self._connect() as db:
+        with self._connection() as db:
             return [dict(row) for row in db.execute(
                 "SELECT id, created_at, decision, risk_score FROM audit_events "
                 "WHERE user_id = ? ORDER BY id", (user_id,)
@@ -152,7 +187,7 @@ class Store:
         """Save a new JSON snapshot; never update an existing one."""
         self._check_user_id(user_id)
         encoded = json.dumps(state, allow_nan=False)
-        with self._connect() as db:
+        with self._connection() as db:
             return db.execute(
                 "INSERT INTO snapshots (user_id, state) VALUES (?, ?)", (user_id, encoded)
             ).lastrowid
@@ -161,7 +196,7 @@ class Store:
         self._check_user_id(user_id)
         if type(snapshot_id) is not int or not 0 < snapshot_id < 2**63:
             raise ValueError("snapshot_id must be a positive SQLite integer ID")
-        with self._connect() as db:
+        with self._connection() as db:
             row = db.execute(
                 "SELECT id, state FROM snapshots WHERE user_id = ? AND id = ?",
                 (user_id, snapshot_id),
@@ -172,7 +207,7 @@ class Store:
         """Explicitly save a pending JSON payload and return its ID."""
         self._check_user_id(user_id)
         encoded = json.dumps(payload, allow_nan=False)
-        with self._connect() as db:
+        with self._connection() as db:
             return db.execute(
                 "INSERT INTO quarantine_items (user_id, payload) VALUES (?, ?)",
                 (user_id, encoded),
@@ -180,12 +215,20 @@ class Store:
 
     def list_pending_quarantine_items(self, user_id: str) -> list[dict]:
         self._check_user_id(user_id)
-        with self._connect() as db:
+        with self._connection() as db:
             return [{"id": row["id"], "payload": json.loads(row["payload"])} for row in db.execute(
                 "SELECT id, payload FROM quarantine_items "
                 "WHERE user_id = ? AND status = 'pending' ORDER BY id",
                 (user_id,),
             )]
+
+    def enqueue_quarantine_with_audit(self, user_id: str, payload: object, *,
+                                      decision: str, risk_score: float) -> int:
+        """Atomically queue a quarantine item and its metadata-only audit event."""
+        with self._transaction():
+            item_id = self.enqueue_quarantine_item(user_id, payload)
+            self.append_audit_event(user_id, decision=decision, risk_score=risk_score)
+        return item_id
 
     @staticmethod
     def _hash_value(value: str) -> str:
@@ -216,7 +259,7 @@ class Store:
         self._check_slot_value(value)
         self._check_source_ref(source_ref)
         value_hash = self._hash_value(value)
-        with self._connect() as db:
+        with self._connection() as db:
             db.execute(
                 """
                 INSERT INTO slots
@@ -243,7 +286,7 @@ class Store:
         """Return one user's slot record, or None when the user has not pinned it."""
         self._check_user_id(user_id)
         self._check_slot(slot)
-        with self._connect() as db:
+        with self._connection() as db:
             row = db.execute(
                 f"SELECT {self._SLOT_COLUMNS} FROM slots WHERE user_id = ? AND slot = ?",
                 (user_id, slot),
@@ -253,7 +296,7 @@ class Store:
     def list_slots(self, user_id: str) -> list[dict]:
         """Return every slot pinned for one user, ordered by slot name."""
         self._check_user_id(user_id)
-        with self._connect() as db:
+        with self._connection() as db:
             return [dict(row) for row in db.execute(
                 f"SELECT {self._SLOT_COLUMNS} FROM slots WHERE user_id = ? ORDER BY slot",
                 (user_id,),
@@ -278,18 +321,44 @@ class Store:
             self._check_slot(slot)
         self._check_source_class(source_class)
         self._check_source_ref(source_ref)
-        with self._connect() as db:
+        with self._connection() as db:
             return db.execute(
                 "INSERT INTO memories (user_id, text, slot, source_class, source_ref) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (user_id, text, slot, source_class, source_ref),
             ).lastrowid
 
+    def commit_allowed_write(
+        self,
+        user_id: str,
+        *,
+        text: str,
+        slot: str | None,
+        slot_value: str | None,
+        source_class: str,
+        source_ref: str,
+        decision: str,
+        risk_score: float,
+    ) -> int:
+        """Atomically save the memory, optional slot pin, and audit event."""
+        with self._transaction():
+            memory_id = self.save_memory(
+                user_id, text=text, slot=slot,
+                source_class=source_class, source_ref=source_ref,
+            )
+            if slot is not None and slot_value is not None:
+                self.pin_slot(
+                    user_id, slot=slot, value=slot_value,
+                    source_class=source_class, source_ref=source_ref,
+                )
+            self.append_audit_event(user_id, decision=decision, risk_score=risk_score)
+        return memory_id
+
     def get_memory(self, user_id: str, memory_id: int) -> dict | None:
         self._check_user_id(user_id)
         if type(memory_id) is not int or not 0 < memory_id < 2**63:
             raise ValueError("memory_id must be a positive SQLite integer ID")
-        with self._connect() as db:
+        with self._connection() as db:
             row = db.execute(
                 f"SELECT {self._MEMORY_COLUMNS} FROM memories WHERE user_id = ? AND id = ?",
                 (user_id, memory_id),
@@ -298,21 +367,24 @@ class Store:
 
     def list_memories(self, user_id: str) -> list[dict]:
         self._check_user_id(user_id)
-        with self._connect() as db:
+        with self._connection() as db:
             return [dict(row) for row in db.execute(
                 f"SELECT {self._MEMORY_COLUMNS} FROM memories WHERE user_id = ? ORDER BY id",
                 (user_id,),
             )]
 
-    def get_quarantine_item(self, item_id: int) -> dict | None:
-        """Return one quarantine item by global ID, or None if it is missing."""
+    def get_quarantine_item(self, item_id: int, *, user_id: str | None = None) -> dict | None:
+        """Return one quarantine item, optionally scoped to its owner."""
         if type(item_id) is not int or not 0 < item_id < 2**63:
             raise ValueError("quarantine item_id must be a positive SQLite integer ID")
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT id, user_id, payload, status FROM quarantine_items WHERE id = ?",
-                (item_id,),
-            ).fetchone()
+        query = "SELECT id, user_id, payload, status FROM quarantine_items WHERE id = ?"
+        params: list = [item_id]
+        if user_id is not None:
+            self._check_user_id(user_id)
+            query += " AND user_id = ?"
+            params.append(user_id)
+        with self._connection() as db:
+            row = db.execute(query, params).fetchone()
         if row is None:
             return None
         return {
@@ -322,23 +394,78 @@ class Store:
             "status": row["status"],
         }
 
-    def resolve_quarantine_item(self, item_id: int, *, resolution: str) -> dict | None:
-        """Mark a pending item approved or rejected; None if the ID is missing."""
+    def resolve_quarantine_item(self, item_id: int, *, resolution: str,
+                                user_id: str | None = None) -> dict | None:
+        """Mark a pending item approved or rejected; None if missing for this owner."""
         if resolution not in ("approved", "rejected"):
             raise ValueError("resolution must be 'approved' or 'rejected'")
         if type(item_id) is not int or not 0 < item_id < 2**63:
             raise ValueError("quarantine item_id must be a positive SQLite integer ID")
-        with self._connect() as db:
-            row = db.execute(
-                "SELECT status FROM quarantine_items WHERE id = ?", (item_id,)
-            ).fetchone()
+        query = "SELECT status FROM quarantine_items WHERE id = ?"
+        params: list = [item_id]
+        if user_id is not None:
+            self._check_user_id(user_id)
+            query += " AND user_id = ?"
+            params.append(user_id)
+        with self._connection() as db:
+            row = db.execute(query, params).fetchone()
             if row is None:
                 return None
             if row["status"] != "pending":
-                raise ValueError("quarantine item is already resolved")
-            db.execute(
+                raise QuarantineAlreadyResolved("quarantine item is already resolved")
+            update = (
                 "UPDATE quarantine_items SET status = ?, "
-                "resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
-                (resolution, item_id),
+                "resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?"
             )
+            uparams: list = [resolution, item_id]
+            if user_id is not None:
+                update += " AND user_id = ?"
+                uparams.append(user_id)
+            db.execute(update, uparams)
         return {"id": item_id, "status": resolution}
+
+    def approve_quarantine_item(self, item_id: int, *, user_id: str) -> dict | None:
+        """Atomically approve one user's pending item: memory, pin, resolution.
+
+        Returns None when the item does not exist for this user. Raises
+        QuarantineBlocked or QuarantineAlreadyResolved for those states. Any
+        storage failure rolls back all three writes.
+        """
+        self._check_user_id(user_id)
+        with self._transaction():
+            item = self.get_quarantine_item(item_id, user_id=user_id)
+            if item is None:
+                return None
+            if item["status"] != "pending":
+                raise QuarantineAlreadyResolved("quarantine item is already resolved")
+            payload = item["payload"]
+            if payload.get("decision") == "block":
+                raise QuarantineBlocked("blocked writes cannot be approved")
+            slot = payload.get("slot")
+            value = payload.get("slot_value")
+            source_class = payload["source_class"]
+            source_ref = payload["source_ref"]
+            text = payload.get("text", "")
+            memory_id = self.save_memory(
+                user_id, text=text, slot=slot,
+                source_class=source_class, source_ref=source_ref,
+            )
+            if slot is not None and value is not None:
+                self.pin_slot(
+                    user_id, slot=slot, value=value,
+                    source_class=source_class, source_ref=source_ref,
+                )
+            self.resolve_quarantine_item(item_id, resolution="approved", user_id=user_id)
+        return {
+            "id": item_id, "status": "approved", "memory_id": memory_id,
+            "slot": slot, "value": value, "source_class": source_class,
+            "user_id": user_id,
+        }
+
+    def reject_quarantine_item(self, item_id: int, *, user_id: str) -> dict | None:
+        """Reject one user's pending item; None if it does not exist for them."""
+        self._check_user_id(user_id)
+        with self._transaction():
+            return self.resolve_quarantine_item(
+                item_id, resolution="rejected", user_id=user_id
+            )
