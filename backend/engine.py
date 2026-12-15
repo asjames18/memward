@@ -148,7 +148,8 @@ def inspect_memory(
                 ],
                 "response_format": {"type": "json_object"},
                 "temperature": 0,
-                "max_tokens": 256,
+                # Fireworks counts reasoning against this budget, before the JSON verdict.
+                "max_tokens": 1024,
             },
         )
         response.raise_for_status()
