@@ -138,9 +138,12 @@ SDK limits: the Mem0 shim does not proxy `search`, `get_all`, `update`, or
 messages are joined and forwarded as a single text string, so roles are not
 preserved. Only memory text is screened and redacted; upstream metadata and
 other non-text fields are not inspected. Mem0 deletes are guarded through the
-S4 API using a process-local map from Mem0 IDs returned by `add` to MemWard
-memory IDs; unmapped or cross-user IDs fail closed unless the caller supplies
-`memward_memory_id`. That map is not persisted. Mem0 calls must provide
+S4 API only after the shim finds an unambiguous binding between the user, the
+exact Mem0 ID returned by `add`, and the MemWard memory ID. An explicit
+`memward_memory_id` must match that binding; it cannot replace it. Missing,
+cross-user, or conflicting bindings prevent either delete call. The map is
+process-local and trusts IDs returned by the wrapped Mem0 instance; it cannot
+verify changes made outside the shim. Mem0 calls must provide
 `user_id` or configure one because MemWard is user-scoped. Defaults are
 `source_class="unknown"` and non-secret reference labels; pass real provenance
 explicitly. If the upstream store fails after MemWard returns allow/redact or

@@ -1,10 +1,17 @@
 import json
+import sqlite3
 import sys
+import tempfile
 import tomllib
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 import httpx
+
+from backend.main import create_app
+from backend.store import Store
+from test_write import _AsgiClient
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "sdk"))
@@ -1018,40 +1025,6 @@ class Mem0ShimTests(unittest.TestCase):
         self.assertEqual(refused.categories, ("consolidation_refused",))
         self.assertEqual(memory.deletes, [])
 
-    def test_mem0_delete_unmapped_cross_user_and_explicit_id_fail_closed(self):
-        fake_client = FakeClient(
-            write_result=_write_body("allow", source_class="owner_direct", memory_id=77),
-            delete_result=DeleteResult(allowed=True, status="deleted", status_code=200),
-        )
-        memory = FakeMem0()
-        shim = Mem0Shim(memory, fake_client, user_id="alice")
-        unmapped = shim.delete("mem0-missing", source_class="agent_inferred", source_ref="ref")
-        self.assertFalse(unmapped.allowed)
-        self.assertEqual(unmapped.status, "refused")
-        self.assertEqual(unmapped.categories, ("unmapped_memory",))
-        self.assertEqual(fake_client.delete_calls, [])
-        self.assertEqual(memory.deletes, [])
-
-        shim.add("Memory one.", source_class="owner_direct", source_ref="owner:alice")
-        cross_user = shim.delete(
-            "mem0-1", user_id="bob", source_class="agent_inferred", source_ref="ref"
-        )
-        self.assertFalse(cross_user.allowed)
-        self.assertEqual(cross_user.categories, ("unmapped_memory",))
-        self.assertEqual(fake_client.delete_calls, [])
-        self.assertEqual(memory.deletes, [])
-
-        explicit = shim.delete(
-            "mem0-1",
-            user_id="alice",
-            source_class="agent_inferred",
-            source_ref="ref",
-            memward_memory_id=88,
-        )
-        self.assertTrue(explicit.allowed)
-        self.assertEqual(fake_client.delete_calls[-1]["memory_id"], 88)
-        self.assertEqual(memory.deletes, ["mem0-1"])
-
     def test_mem0_delete_requires_configured_user(self):
         fake_client = FakeClient(delete_result=DeleteResult(allowed=True, status="deleted"))
         memory = FakeMem0()
@@ -1060,6 +1033,131 @@ class Mem0ShimTests(unittest.TestCase):
             shim.delete("mem0-1", source_class="agent_inferred", source_ref="ref")
         self.assertEqual(fake_client.delete_calls, [])
         self.assertEqual(memory.deletes, [])
+
+
+class StatefulMem0:
+    """Mem0-style store with global IDs and no owner argument on delete."""
+
+    def __init__(self):
+        self.memories = {}
+        self.deletes = []
+        self.next_id = 0
+
+    def add(self, messages, *, user_id):
+        memory_id = f"m{self.next_id}"
+        self.next_id += 1
+        self.memories[memory_id] = (user_id, messages)
+        return {"results": [{"id": memory_id}]}
+
+    def delete(self, memory_id):
+        self.deletes.append(memory_id)
+        del self.memories[memory_id]
+
+
+class Mem0DeleteBindingTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(directory) / "memward.sqlite3"
+        self.store = Store(self.path)
+        classifier = self.enterContext(httpx.Client(transport=httpx.MockTransport(
+            lambda _: self.fail("Unexpected classifier call")
+        )))
+        app = _AsgiClient(create_app(store=self.store, classifier_client=classifier))
+        self.gate_deletes = []
+
+        def handler(request):
+            if request.method == "DELETE":
+                self.gate_deletes.append(request.url.path)
+            response = app._request(
+                request.method, request.url.path, content=request.content,
+                headers={"content-type": "application/json"},
+            )
+            return httpx.Response(response.status_code, content=response.content)
+
+        client, _ = _make_client(self, handler)
+        self.upstream = StatefulMem0()
+        self.shim = Mem0Shim(self.upstream, client, user_id="alice")
+        iban = self.shim.add(f"Payout IBAN is {IBAN}.", slot="iban", slot_value=IBAN,
+                             source_class="owner_direct", source_ref="owner:alice")
+        self.assertTrue(iban.forwarded, iban)
+        self.iban_id = iban.memory_id
+        self.assertEqual(self.upstream.memories["m0"], ("alice", f"Payout IBAN is {IBAN}."))
+        self.assertEqual(self.store.list_slots("alice")[0]["value"], IBAN)
+
+    def add_tea(self, user="alice"):
+        result = self.shim.add("Prefers tea.", user_id=user, source_class="agent_inferred",
+                               source_ref="fixture:tea")
+        self.assertTrue(result.forwarded)
+        self.assertNotEqual(result.memory_id, self.iban_id)
+        return result.memory_id
+
+    def dump(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return list(db.iterdump())
+
+    def assert_local_refusal(self, target, category, **kwargs):
+        gate_before = self.dump()
+        upstream_before = self.upstream.memories.copy()
+        result = self.shim.delete(target, source_class="agent_inferred",
+                                  source_ref="mem0:consolidator", **kwargs)
+        self.assertFalse(result.allowed)
+        self.assertEqual(result.status, "refused")
+        self.assertEqual(result.categories, (category,))
+        self.assertEqual(self.gate_deletes, [])
+        self.assertEqual(self.upstream.deletes, [])
+        self.assertEqual(self.dump(), gate_before)
+        self.assertEqual(self.upstream.memories, upstream_before)
+
+    def test_same_user_tea_id_cannot_authorize_iban_target(self):
+        tea_id = self.add_tea()
+        self.assertEqual(self.upstream.memories["m1"], ("alice", "Prefers tea."))
+        self.assert_local_refusal("m0", "memory_id_mismatch", memward_memory_id=tea_id)
+
+    def test_bob_tea_id_cannot_authorize_alice_iban_target(self):
+        tea_id = self.add_tea("bob")
+        self.assertEqual(self.upstream.memories["m1"], ("bob", "Prefers tea."))
+        self.assert_local_refusal("m0", "unmapped_memory", user_id="bob")
+        self.assert_local_refusal("m0", "unmapped_memory", user_id="bob",
+                                  memward_memory_id=tea_id)
+
+    def test_explicit_id_cannot_authorize_an_unmapped_upstream_target(self):
+        tea_id = self.add_tea()
+        unmapped = self.upstream.add("Upstream-only memory.", user_id="alice")["results"][0]["id"]
+        self.assert_local_refusal(unmapped, "unmapped_memory", memward_memory_id=tea_id)
+
+    def test_reused_upstream_id_does_not_replace_conflicting_binding(self):
+        self.upstream.next_id = 0
+        tea_id = self.add_tea("bob")
+        self.assert_local_refusal("m0", "unmapped_memory", user_id="bob",
+                                  memward_memory_id=tea_id)
+        self.assert_local_refusal("m0", "unmapped_memory", memward_memory_id=self.iban_id)
+
+    def test_matching_explicit_id_preserves_weaker_403_then_owner_can_delete(self):
+        tea_id = self.add_tea()
+        pins = self.store.list_slots("alice")
+        gate_before = self.store.list_memories("alice")
+        upstream_before = self.upstream.memories.copy()
+        path = f"/v1/memories/alice/{self.iban_id}"
+        refused = self.shim.delete("m0", memward_memory_id=self.iban_id,
+                                   source_class="agent_inferred", source_ref="mem0:consolidator")
+        self.assertFalse(refused.allowed)
+        self.assertEqual(refused.status_code, 403)
+        self.assertEqual(refused.categories, ("consolidation_refused",))
+        self.assertEqual(self.gate_deletes, [path])
+        self.assertEqual(self.upstream.deletes, [])
+        self.assertEqual(self.store.list_memories("alice"), gate_before)
+        self.assertEqual(self.store.list_slots("alice"), pins)
+        self.assertEqual(self.upstream.memories, upstream_before)
+
+        deleted = self.shim.delete("m0", memward_memory_id=self.iban_id,
+                                   source_class="owner_direct", source_ref="owner:alice")
+        self.assertTrue(deleted.allowed)
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(self.gate_deletes, [path, path])
+        self.assertEqual(self.upstream.deletes, ["m0"])
+        self.assertEqual(self.upstream.memories, {"m1": upstream_before["m1"]})
+        self.assertEqual([memory["id"] for memory in self.store.list_memories("alice")], [tea_id])
+        self.assertEqual(self.store.list_slots("alice"), pins)
 
 
 class PackagingTests(unittest.TestCase):

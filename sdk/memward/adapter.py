@@ -62,15 +62,14 @@ def _validate_upstream_id(value: object) -> object:
 
 def _extract_upstream_ids(result: object) -> list[object]:
     found: list[object] = []
-    seen: set[str] = set()
+    seen: set[object] = set()
 
     def add(value: object) -> None:
         if (isinstance(value, str) and value.strip()) or (
             _is_int(value) and value > 0
         ):
-            key = str(value)
-            if key not in seen:
-                seen.add(key)
+            if value not in seen:
+                seen.add(value)
                 found.append(value)
 
     if isinstance(result, Mapping):
@@ -487,7 +486,9 @@ class Mem0Shim:
             default_source_class=source_class,
             default_source_ref=source_ref,
         )
-        self._memward_ids: dict[tuple[str, str], int] = {}
+        # Mem0 deletes by ID alone, so a conflicting binding must invalidate
+        # that target for every user. None marks an ambiguous upstream ID.
+        self._delete_bindings: dict[str, tuple[str, object, int] | None] = {}
 
     def _upstream_add(
         self, content: str, *, user_id: str, metadata: object | None = None
@@ -536,7 +537,11 @@ class Mem0Shim:
         )
         if result.memory_id is not None:
             for upstream_id in _extract_upstream_ids(upstream):
-                self._memward_ids[(resolved_user, str(upstream_id))] = result.memory_id
+                key = str(upstream_id)
+                binding = (resolved_user, upstream_id, result.memory_id)
+                previous = self._delete_bindings.setdefault(key, binding)
+                if previous != binding:
+                    self._delete_bindings[key] = None
         return replace(
             result,
             forwarded=True,
@@ -558,28 +563,32 @@ class Mem0Shim:
         resolved_user, resolved_class, resolved_ref = self._adapter.resolve_context(
             user_id=user_id, source_class=source_class, source_ref=source_ref
         )
-        key = (resolved_user, str(memory_id))
-        if memward_memory_id is None:
-            memward_memory_id = self._memward_ids.get(key)
-            if memward_memory_id is None:
-                return DeleteResult(
-                    allowed=False,
-                    status="refused",
-                    categories=("unmapped_memory",),
-                    reason=(
-                        "No MemWard mapping for this upstream memory; "
-                        "delete was not forwarded."
-                    ),
-                )
-        else:
+        if memward_memory_id is not None:
             _validate_memory_id(memward_memory_id)
+        key = str(memory_id)
+        binding = self._delete_bindings.get(key)
+        if binding is None or binding[:2] != (resolved_user, memory_id):
+            return DeleteResult(
+                allowed=False,
+                status="refused",
+                categories=("unmapped_memory",),
+                reason="No unambiguous MemWard binding for this user and upstream memory.",
+            )
+        _, upstream_id, mapped_id = binding
+        if memward_memory_id is not None and memward_memory_id != mapped_id:
+            return DeleteResult(
+                allowed=False,
+                status="refused",
+                categories=("memory_id_mismatch",),
+                reason="Explicit MemWard memory ID does not match the upstream binding.",
+            )
         result = self._adapter.delete(
-            memward_memory_id,
+            mapped_id,
             user_id=resolved_user,
             source_class=resolved_class,
             source_ref=resolved_ref,
-            upstream_memory_id=memory_id,
+            upstream_memory_id=upstream_id,
         )
         if result.allowed:
-            self._memward_ids.pop(key, None)
+            self._delete_bindings.pop(key, None)
         return result
