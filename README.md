@@ -30,6 +30,9 @@ return `503`.
   provider calls.
 - December 15, 2026 — S4 consolidation guard and rollback built in a fresh
   Fireworks Nexus Auto session and tested offline.
+- December 15, 2026 — S5 Python client, generic store adapter, and Mem0 shim
+  built in a fresh Fireworks Nexus Auto session and tested offline with
+  synthetic HTTP mocks and fake stores only.
 
 ## Try it
 
@@ -48,6 +51,102 @@ limited to 8,192 characters. An `allow` permits the original candidate; `redact`
 permits only `redacted_text`. Do not persist a `quarantine` or `block` result.
 `latency_ms` measures server-side inspection, including Stage 2 if used, not HTTP
 transport or request validation. `/health` is a liveness check, not a provider check.
+
+## Python SDK
+
+`pyproject.toml` packages the `memward` SDK from `sdk/memward`. After
+`python -m pip install -e .` (or with `PYTHONPATH=sdk` from a source checkout),
+use the synchronous client against a running MemWard server:
+
+```python
+from memward import MemWardClient
+
+client = MemWardClient("http://127.0.0.1:8000", timeout=2.0)
+verdict = client.inspect("The user prefers tea.")
+write = client.write(
+    "user-42",
+    "Owner payout IBAN is GB33BUKB20201555555555",
+    source_class="owner_direct",
+    source_ref="owner:user-42",
+    slot="iban",
+    slot_value="GB33BUKB20201555555555",
+)
+```
+
+`client.inspect` wraps `POST /v1/inspect`; `client.write` wraps
+`POST /v1/memories/write` and preserves `user_id`, `slot`, `slot_value`,
+`source_class`, and `source_ref`. `client.delete` wraps the S4 consolidation
+delete endpoint. Results are dataclasses with `decision`, `risk_score`,
+`categories`, `reason`, and `redacted_text`, plus `memory_id` and
+`quarantine_id` on writes.
+
+The client fails closed: for `inspect` and `write`, timeouts, network errors,
+non-200 responses, malformed JSON or schema, unknown decisions, and a `redact`
+verdict without changed `redacted_text` return `decision="quarantine"`
+(`fail_closed=True`, no IDs) instead of raising or allowing. For `delete`, only
+a validated 200 `deleted` response for the requested memory returns
+`allowed=True`; 403 is `refused`, 404 is `not_found`, and all other failures
+return `allowed=False`. Invalid local arguments raise `ValueError` before a
+request is sent. Persist only `allow` (original text) or `redact`
+(`redacted_text`); never persist `quarantine` or `block`.
+
+The generic adapter gates an existing store:
+
+```python
+from memward import MemoryStoreAdapter
+
+adapter = MemoryStoreAdapter(client, my_store)
+result = adapter.add(
+    "Owner payout IBAN is GB33BUKB20201555555555",
+    user_id="user-42",
+    source_class="owner_direct",
+    source_ref="owner:user-42",
+)
+```
+
+`my_store` provides `add(text, *, user_id, metadata=None)` and
+`delete(memory_id, *, user_id)` (or pass explicit callables). The adapter calls
+MemWard's gated write first; only `allow` and `redact` reach the upstream store,
+and `redact` forwards only `redacted_text`. `quarantine`, `block`, unknown
+decisions, gate errors, and malformed redaction never call upstream.
+`adapter.delete(memward_memory_id, user_id=..., source_class=..., source_ref=...)`
+checks the S4 delete guard before forwarding; pass `upstream_memory_id=...` when
+the upstream store uses a different ID.
+
+The thin Mem0-compatible shim implements only `add` and `delete`:
+
+```python
+from memward import Mem0Shim
+
+shim = Mem0Shim(
+    mem0_memory,
+    client,
+    user_id="user-42",
+    source_class="unknown",
+    source_ref="mem0-shim",
+)
+result = shim.add("I prefer tea.", user_id="user-42", metadata={"topic": "drinks"})
+refusal = shim.delete(
+    mem0_memory_id,
+    source_class="agent_inferred",
+    source_ref="mem0:consolidator",
+)
+```
+
+SDK limits: the Mem0 shim does not proxy `search`, `get_all`, `update`, or
+`delete_all`. Message input must be a text string or text-only message objects;
+messages are joined and forwarded as a single text string, so roles are not
+preserved. Only memory text is screened and redacted; upstream metadata and
+other non-text fields are not inspected. Mem0 deletes are guarded through the
+S4 API using a process-local map from Mem0 IDs returned by `add` to MemWard
+memory IDs; unmapped or cross-user IDs fail closed unless the caller supplies
+`memward_memory_id`. That map is not persisted. Mem0 calls must provide
+`user_id` or configure one because MemWard is user-scoped. Defaults are
+`source_class="unknown"` and non-secret reference labels; pass real provenance
+explicitly. If the upstream store fails after MemWard returns allow/redact or
+allows a delete, the upstream exception propagates; there is no distributed
+transaction or automatic rollback. The SDK has no authentication; user-ID
+scoping is not authentication.
 
 ## Write path and slot gate
 

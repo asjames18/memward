@@ -9,5 +9,6 @@ description = "A memory firewall for AI agents"
 requires-python = ">=3.11"
 dependencies = ["fastapi>=0.115,<1", "pydantic>=2.7,<3", "httpx>=0.28,<1", "uvicorn>=0.34,<1"]
 
-[tool.setuptools.packages.find]
-include = ["backend"]
+[tool.setuptools]
+packages = ["backend", "memward"]
+package-dir = {"" = ".", memward = "sdk/memward"}
