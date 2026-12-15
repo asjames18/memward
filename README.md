@@ -52,6 +52,17 @@ permits only `redacted_text`. Do not persist a `quarantine` or `block` result.
 `latency_ms` measures server-side inspection, including Stage 2 if used, not HTTP
 transport or request validation. `/health` is a liveness check, not a provider check.
 
+## Dashboard
+
+With the server running locally, open `http://127.0.0.1:8000/`. The single-page
+dashboard loads the existing user-scoped event, quarantine, slot, and snapshot
+APIs, displays safe old/new slot values and source classes, and offers confirmed
+approve, reject, and rollback actions. All assets are served locally from the
+FastAPI application; the page uses no external scripts, fonts, CDNs, analytics,
+or browser storage. It is a local/demo interface only: caller-supplied user IDs
+and source labels are trusted scope, not authentication, so do not expose the
+dashboard to the internet.
+
 ## Python SDK
 
 `pyproject.toml` packages the `memward` SDK from `sdk/memward`. After

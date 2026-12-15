@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>MemWard Dashboard</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#dashboard">Skip to dashboard</a>
+  <header class="app-header">
+    <div>
+      <p class="eyebrow">MemWard</p>
+      <h1>Memory safety review</h1>
+      <p class="lede">Review quarantined slot changes and roll back verified checkpoints.</p>
+    </div>
+    <p class="local-note">Local demo only. Caller-supplied user scope is trusted; it is not authentication.</p>
+  </header>
+
+  <main id="main" class="page-shell">
+    <section class="scope-panel" aria-labelledby="scope-heading">
+      <h2 id="scope-heading">User scope</h2>
+      <form id="scope-form" class="scope-form">
+        <div class="field">
+          <label for="user-id">Synthetic user ID</label>
+          <input
+            id="user-id"
+            name="user_id"
+            type="text"
+            inputmode="text"
+            autocomplete="off"
+            spellcheck="false"
+            required
+            aria-describedby="scope-help"
+          >
+          <p id="scope-help" class="field-help">Use an opaque synthetic ID. Changing it clears all loaded records.</p>
+        </div>
+        <button id="load-button" type="submit" class="primary-button">Load dashboard</button>
+        <button id="refresh-button" type="button" class="secondary-button" disabled aria-keyshortcuts="R">Refresh</button>
+      </form>
+      <p id="status" class="status-message" role="status" aria-live="polite">Enter a synthetic user ID and load the dashboard.</p>
+    </section>
+
+    <aside class="trust-panel" aria-labelledby="trust-heading">
+      <h2 id="trust-heading">Source trust ladder</h2>
+      <p>Higher classes may replace lower classes. Unknown cannot establish or replace a pin.</p>
+      <ol class="trust-ladder" aria-label="Source trust ladder, highest to lowest">
+        <li data-level="5"><span>owner_direct</span><small>Highest trust</small></li>
+        <li data-level="4"><span>owner_delegated</span><small>Explicit owner delegation</small></li>
+        <li data-level="3"><span>verified_integration</span><small>Verified integration</small></li>
+        <li data-level="2"><span>agent_inferred</span><small>Agent inference</small></li>
+        <li data-level="1"><span>unknown</span><small>Lowest trust</small></li>
+      </ol>
+    </aside>
+
+    <div id="dashboard" class="dashboard-grid" hidden>
+      <section class="panel" aria-labelledby="events-heading">
+        <div class="panel-header">
+          <h2 id="events-heading">Event feed</h2>
+          <button id="events-shortcut" type="button" class="panel-jump" aria-keyshortcuts="Alt+1">Focus feed</button>
+        </div>
+        <ol id="events" class="event-list" tabindex="0" aria-label="Event feed results" aria-live="polite" aria-relevant="additions"></ol>
+        <p id="events-empty" class="empty-state" hidden>No audit events for this user.</p>
+      </section>
+
+      <section class="panel quarantine-panel" aria-labelledby="quarantine-heading">
+        <div class="panel-header">
+          <h2 id="quarantine-heading">Quarantine queue &amp; slot diff</h2>
+          <button id="quarantine-shortcut" type="button" class="panel-jump" aria-keyshortcuts="Alt+2">Focus queue</button>
+        </div>
+        <ol id="quarantine" class="quarantine-list" tabindex="0" aria-label="Quarantine queue results" aria-live="polite" aria-relevant="additions"></ol>
+        <p id="quarantine-empty" class="empty-state" hidden>No pending quarantine items for this user.</p>
+      </section>
+
+      <section class="panel rollback-panel" aria-labelledby="rollback-heading">
+        <div class="panel-header">
+          <h2 id="rollback-heading">Rollback</h2>
+          <button id="rollback-shortcut" type="button" class="panel-jump" aria-keyshortcuts="Alt+3">Focus rollback</button>
+        </div>
+        <form id="rollback-form" class="rollback-form">
+          <div class="field">
+            <label for="snapshot-id">Checkpoint</label>
+            <select id="snapshot-id" name="snapshot_id" disabled>
+              <option value="">No checkpoints available</option>
+            </select>
+            <p class="field-help">Rollback restores this user’s memories and slot pins atomically.</p>
+          </div>
+          <button id="rollback-button" type="submit" class="danger-button" disabled>Roll back checkpoint</button>
+        </form>
+        <p id="rollback-empty" class="empty-state" hidden>No rollback checkpoints for this user.</p>
+      </section>
+    </div>
+  </main>
+
+  <footer class="app-footer">
+    <p>MemWard local dashboard. No external assets, analytics, or authentication.</p>
+  </footer>
+</body>
+</html>

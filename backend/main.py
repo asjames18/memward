@@ -2,13 +2,14 @@
 
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from time import perf_counter
 from typing import Literal
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
 from backend.engine import Inspection, Text, Verdict, inspect_memory
@@ -102,6 +103,37 @@ def create_app(
     app.state.classifier = client
     app.state.store = store
     app.state.gate = SlotGate(store) if store is not None else None
+    ui_dir = Path(__file__).resolve().parent.parent / "ui"
+    asset_types = {
+        "index.html": "text/html; charset=utf-8",
+        "styles.css": "text/css; charset=utf-8",
+        "app.js": "text/javascript; charset=utf-8",
+    }
+
+    def _dashboard_asset(asset_name: str) -> Response:
+        media_type = asset_types.get(asset_name)
+        if media_type is None:
+            raise HTTPException(status_code=404, detail="Dashboard asset not found.")
+        return Response(
+            (ui_dir / asset_name).read_text(encoding="utf-8"),
+            media_type=media_type,
+            headers={
+                "Content-Security-Policy": (
+                    "default-src 'self'; script-src 'self'; style-src 'self'; "
+                    "connect-src 'self'; img-src 'self'; font-src 'self'; "
+                    "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+                ),
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.get("/", include_in_schema=False)
+    async def dashboard():
+        return _dashboard_asset("index.html")
+
+    @app.get("/assets/{asset_name}", include_in_schema=False)
+    async def dashboard_asset(asset_name: str):
+        return _dashboard_asset(asset_name)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, _error: RequestValidationError):
