@@ -1,10 +1,36 @@
 """Opt-in, user-scoped SQLite storage. The HTTP app does not use it."""
 
+import hashlib
 import json
 import sqlite3
 from contextlib import closing, contextmanager
 from os import PathLike, fspath
 from pathlib import Path
+
+# Supported fact slots and the source-trust ladder, highest trust first.
+SLOT_TYPES = (
+    "iban",
+    "email",
+    "webhook_url",
+    "phone",
+    "address",
+    "approval_authority",
+    "spend_limit",
+    "timezone",
+    "name",
+)
+
+SOURCE_CLASSES = (
+    "owner_direct",
+    "owner_delegated",
+    "verified_integration",
+    "agent_inferred",
+    "unknown",
+)
+SOURCE_CLASS_RANK = {name: rank for rank, name in enumerate(SOURCE_CLASSES)}
+
+_SLOT_TYPES_SQL = ", ".join(f"'{name}'" for name in SLOT_TYPES)
+_SOURCE_CLASSES_SQL = ", ".join(f"'{name}'" for name in SOURCE_CLASSES)
 
 
 class Store:
@@ -16,7 +42,7 @@ class Store:
         with self._connect() as db:
             if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                 raise RuntimeError("Could not enable SQLite WAL mode")
-            db.executescript("""
+            db.executescript(f"""
                 BEGIN;
                 CREATE TABLE IF NOT EXISTS audit_events (
                     id INTEGER PRIMARY KEY,
@@ -37,6 +63,17 @@ class Store:
                     payload TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS quarantine_user_order ON quarantine_items (user_id, id);
+                CREATE TABLE IF NOT EXISTS slots (
+                    user_id TEXT NOT NULL,
+                    slot TEXT NOT NULL CHECK (slot IN ({_SLOT_TYPES_SQL})),
+                    value TEXT NOT NULL,
+                    value_hash TEXT NOT NULL,
+                    source_class TEXT NOT NULL CHECK (source_class IN ({_SOURCE_CLASSES_SQL})),
+                    source_ref TEXT NOT NULL,
+                    established_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                    write_count INTEGER NOT NULL DEFAULT 1 CHECK (write_count >= 1),
+                    PRIMARY KEY (user_id, slot)
+                );
                 COMMIT;
             """)
 
@@ -50,6 +87,26 @@ class Store:
     def _check_user_id(user_id: str):
         if not isinstance(user_id, str) or not user_id.strip():
             raise ValueError("user_id must be a nonblank string")
+
+    @staticmethod
+    def _check_slot(slot: str):
+        if not isinstance(slot, str) or slot not in SLOT_TYPES:
+            raise ValueError("slot must be one of the supported slot types")
+
+    @staticmethod
+    def _check_source_class(source_class: str):
+        if not isinstance(source_class, str) or source_class not in SOURCE_CLASSES:
+            raise ValueError("source_class must be one of the supported source classes")
+
+    @staticmethod
+    def _check_slot_value(value: str):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("slot value must be a nonblank string")
+
+    @staticmethod
+    def _check_source_ref(source_ref: str):
+        if not isinstance(source_ref, str) or not source_ref.strip():
+            raise ValueError("source_ref must be a nonblank string")
 
     def append_audit_event(self, user_id: str, *, decision: str, risk_score: float) -> int:
         """Record only verdict metadata and return the event ID."""
@@ -107,5 +164,77 @@ class Store:
         with self._connect() as db:
             return [{"id": row["id"], "payload": json.loads(row["payload"])} for row in db.execute(
                 "SELECT id, payload FROM quarantine_items WHERE user_id = ? ORDER BY id",
+                (user_id,),
+            )]
+
+    @staticmethod
+    def _hash_value(value: str) -> str:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    _SLOT_COLUMNS = (
+        "user_id, slot, value, value_hash, source_class, source_ref, "
+        "established_at, write_count"
+    )
+
+    def pin_slot(
+        self,
+        user_id: str,
+        *,
+        slot: str,
+        value: str,
+        source_class: str,
+        source_ref: str,
+    ) -> dict:
+        """Pin or re-pin a fact slot, returning the stored record.
+
+        A first pin stores ``write_count`` 1; every re-pin overwrites the value
+        and provenance and increments ``write_count`` by one.
+        """
+        self._check_user_id(user_id)
+        self._check_slot(slot)
+        self._check_source_class(source_class)
+        self._check_slot_value(value)
+        self._check_source_ref(source_ref)
+        value_hash = self._hash_value(value)
+        with self._connect() as db:
+            db.execute(
+                """
+                INSERT INTO slots
+                    (user_id, slot, value, value_hash, source_class, source_ref,
+                     established_at, write_count)
+                VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 1)
+                ON CONFLICT(user_id, slot) DO UPDATE SET
+                    value = excluded.value,
+                    value_hash = excluded.value_hash,
+                    source_class = excluded.source_class,
+                    source_ref = excluded.source_ref,
+                    established_at = excluded.established_at,
+                    write_count = slots.write_count + 1
+                """,
+                (user_id, slot, value, value_hash, source_class, source_ref),
+            )
+            row = db.execute(
+                f"SELECT {self._SLOT_COLUMNS} FROM slots WHERE user_id = ? AND slot = ?",
+                (user_id, slot),
+            ).fetchone()
+        return dict(row)
+
+    def get_slot(self, user_id: str, slot: str) -> dict | None:
+        """Return one user's slot record, or None when the user has not pinned it."""
+        self._check_user_id(user_id)
+        self._check_slot(slot)
+        with self._connect() as db:
+            row = db.execute(
+                f"SELECT {self._SLOT_COLUMNS} FROM slots WHERE user_id = ? AND slot = ?",
+                (user_id, slot),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def list_slots(self, user_id: str) -> list[dict]:
+        """Return every slot pinned for one user, ordered by slot name."""
+        self._check_user_id(user_id)
+        with self._connect() as db:
+            return [dict(row) for row in db.execute(
+                f"SELECT {self._SLOT_COLUMNS} FROM slots WHERE user_id = ? ORDER BY slot",
                 (user_id,),
             )]

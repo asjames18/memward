@@ -1,10 +1,11 @@
+import hashlib
 import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
 
-from backend.store import Store
+from backend.store import SLOT_TYPES, SOURCE_CLASSES, Store
 
 
 class StoreTests(unittest.TestCase):
@@ -114,3 +115,124 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.list_audit_events("alice"), [])
         self.assertEqual(self.store.list_pending_quarantine_items("alice"), [])
         self.assertIsNone(self.store.read_snapshot("alice", 1))
+
+    def test_pin_and_read_back_slot(self):
+        value = "GB33BUKB20201555555555"
+        record = self.store.pin_slot(
+            "alice", slot="iban", value=value,
+            source_class="owner_direct", source_ref="owner:alice",
+        )
+        self.assertEqual(record["user_id"], "alice")
+        self.assertEqual(record["slot"], "iban")
+        self.assertEqual(record["value"], value)
+        self.assertEqual(record["value_hash"], hashlib.sha256(value.encode()).hexdigest())
+        self.assertEqual(record["source_class"], "owner_direct")
+        self.assertEqual(record["source_ref"], "owner:alice")
+        self.assertEqual(record["write_count"], 1)
+        self.assertTrue(record["established_at"])
+        self.assertEqual(self.store.get_slot("alice", "iban"), record)
+        self.assertEqual(self.store.list_slots("alice"), [record])
+        self.assertIsNone(self.store.get_slot("alice", "email"))
+        with closing(sqlite3.connect(self.path)) as db:
+            columns = [row[1] for row in db.execute("PRAGMA table_info(slots)")]
+        self.assertEqual(columns, [
+            "user_id", "slot", "value", "value_hash", "source_class",
+            "source_ref", "established_at", "write_count",
+        ])
+
+    def test_all_slot_types_and_source_classes_are_accepted(self):
+        for slot in SLOT_TYPES:
+            with self.subTest(slot=slot):
+                record = self.store.pin_slot(
+                    "alice", slot=slot, value=f"{slot}-value",
+                    source_class="owner_direct", source_ref="owner:alice",
+                )
+                self.assertEqual(record["slot"], slot)
+        for source_class in SOURCE_CLASSES:
+            with self.subTest(source_class=source_class):
+                record = self.store.pin_slot(
+                    "bob", slot="name", value=f"value-{source_class}",
+                    source_class=source_class, source_ref=f"ref:{source_class}",
+                )
+                self.assertEqual(record["source_class"], source_class)
+        self.assertEqual([r["slot"] for r in self.store.list_slots("alice")],
+                         sorted(SLOT_TYPES))
+
+    def test_slots_are_user_scoped(self):
+        self.store.pin_slot("alice", slot="iban", value="ALICE-IBAN",
+                            source_class="owner_direct", source_ref="owner:alice")
+        self.store.pin_slot("bob", slot="iban", value="BOB-IBAN",
+                            source_class="owner_direct", source_ref="owner:bob")
+        self.assertEqual(self.store.get_slot("alice", "iban")["value"], "ALICE-IBAN")
+        self.assertEqual(self.store.get_slot("bob", "iban")["value"], "BOB-IBAN")
+        self.assertEqual([r["value"] for r in self.store.list_slots("alice")], ["ALICE-IBAN"])
+        self.assertEqual([r["value"] for r in self.store.list_slots("bob")], ["BOB-IBAN"])
+        self.assertEqual(self.store.list_slots("carol"), [])
+        # Re-pinning bob must not disturb alice's independent slot.
+        self.store.pin_slot("bob", slot="iban", value="BOB-IBAN-2",
+                            source_class="owner_delegated", source_ref="owner:bob")
+        alice = self.store.get_slot("alice", "iban")
+        self.assertEqual(alice["value"], "ALICE-IBAN")
+        self.assertEqual(alice["write_count"], 1)
+        self.assertEqual(self.store.get_slot("bob", "iban")["write_count"], 2)
+
+    def test_invalid_slot_and_source_are_rejected(self):
+        good = {"value": "x", "source_class": "owner_direct", "source_ref": "owner:alice"}
+        for bad_slot in ("password", "", "IBAN", "email ", "unknown"):
+            with self.subTest(slot=bad_slot), self.assertRaises(ValueError):
+                self.store.pin_slot("alice", slot=bad_slot, **good)
+        for bad_source in ("owner", "", "OWNER_DIRECT", "root", "trusted"):
+            with self.subTest(source=bad_source), self.assertRaises(ValueError):
+                self.store.pin_slot("alice", slot="iban", value="x",
+                                    source_class=bad_source, source_ref="owner:alice")
+        with self.assertRaises(ValueError):
+            self.store.pin_slot("alice", slot="iban", value="   ",
+                                source_class="owner_direct", source_ref="owner:alice")
+        with self.assertRaises(ValueError):
+            self.store.pin_slot("alice", slot="iban", value="x",
+                                source_class="owner_direct", source_ref="  ")
+        with self.assertRaises(ValueError):
+            self.store.pin_slot(" ", slot="iban", value="x",
+                                source_class="owner_direct", source_ref="owner:alice")
+        with self.assertRaises(ValueError):
+            self.store.get_slot("alice", "nope")
+        self.assertEqual(self.store.list_slots("alice"), [])
+
+    def test_repin_increments_write_count_and_updates_value(self):
+        first = self.store.pin_slot(
+            "alice", slot="email", value="old@example.com",
+            source_class="owner_direct", source_ref="owner:alice",
+        )
+        self.assertEqual(first["write_count"], 1)
+        second = self.store.pin_slot(
+            "alice", slot="email", value="new@example.com",
+            source_class="owner_delegated", source_ref="owner:alice",
+        )
+        self.assertEqual(second["write_count"], 2)
+        self.assertEqual(second["value"], "new@example.com")
+        self.assertEqual(second["value_hash"],
+                         hashlib.sha256(b"new@example.com").hexdigest())
+        self.assertEqual(second["source_class"], "owner_delegated")
+        self.assertGreaterEqual(second["established_at"], first["established_at"])
+        third = self.store.pin_slot(
+            "alice", slot="email", value="new@example.com",
+            source_class="owner_delegated", source_ref="owner:alice",
+        )
+        self.assertEqual(third["write_count"], 3)
+        self.assertEqual(len(self.store.list_slots("alice")), 1)
+
+    def test_slots_persist_after_reopen(self):
+        pinned = self.store.pin_slot(
+            "alice", slot="webhook_url", value="https://hook.example/x",
+            source_class="verified_integration", source_ref="slack:app",
+        )
+        self.store = Store(self.path)
+        self.assertEqual(self.store.get_slot("alice", "webhook_url"), pinned)
+        self.assertEqual(self.store.list_slots("alice"), [pinned])
+        repinned = self.store.pin_slot(
+            "alice", slot="webhook_url", value="https://hook.example/y",
+            source_class="owner_direct", source_ref="owner:alice",
+        )
+        self.assertEqual(repinned["write_count"], 2)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))

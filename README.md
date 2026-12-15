@@ -88,6 +88,30 @@ pending = store.list_pending_quarantine_items("user-42")
   never stores text or enqueues anything. There is no snapshot restore or
   quarantine approval/rejection workflow.
 
+Provenance slots record which source established each fact slot:
+
+```python
+store.pin_slot(
+    "user-42", slot="iban", value="GB33BUKB20201555555555",
+    source_class="owner_direct", source_ref="owner:user-42",
+)
+slot = store.get_slot("user-42", "iban")
+slots = store.list_slots("user-42")
+```
+
+- Slot names are limited to `iban`, `email`, `webhook_url`, `phone`, `address`,
+  `approval_authority`, `spend_limit`, `timezone`, and `name`. Source classes
+  follow the trust ladder `owner_direct` > `owner_delegated` >
+  `verified_integration` > `agent_inferred` > `unknown`. Each record stores the
+  value, its SHA-256 `value_hash`, the source, `established_at`, and
+  `write_count`.
+- `pin_slot` inserts a slot or overwrites it on re-pin, incrementing
+  `write_count` and refreshing `established_at`; it returns the stored record.
+  Reads are user-scoped: `get_slot` returns `None` and `list_slots` returns `[]`
+  for another user. Unknown slot names, unknown source classes, or blank
+  values, source refs, and user IDs raise `ValueError`. This is storage only;
+  no write gate, HTTP endpoint, or quarantine logic consumes it yet.
+
 The database and SQLite sidecar files are plaintext. Use an owner-protected
 path in a private directory outside the repository. The store has no encryption,
 automatic retention, or erasure support.
