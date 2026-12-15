@@ -19,6 +19,7 @@ from backend.store import (
     QuarantineAlreadyResolved,
     QuarantineBlocked,
     QuarantineMaskedValue,
+    QuarantineUnsafePayload,
     Store,
     user_scope_key,
 )
@@ -182,6 +183,11 @@ def create_app(
             result = store.approve_quarantine_item(item_id, user_id=user_id)
         except QuarantineBlocked:
             raise HTTPException(status_code=409, detail="Blocked writes cannot be approved.")
+        except QuarantineUnsafePayload:
+            raise HTTPException(
+                status_code=409,
+                detail="Unsafe quarantine payloads cannot be approved.",
+            )
         except QuarantineMaskedValue:
             raise HTTPException(status_code=409, detail="Masked slot values cannot be approved.")
         except QuarantineAlreadyResolved:

@@ -74,7 +74,14 @@ def _protect_json_value(
             else:
                 safe_key = key
             if safe_key in sanitized:
-                raise ValueError("quarantine payload keys collide after redaction")
+                if reject_unsafe or not isinstance(safe_key, str):
+                    raise ValueError("quarantine payload keys collide after redaction")
+                # Read-side masking keeps legacy lists usable when distinct
+                # unsafe keys collapse to the same marker.
+                suffix = 2
+                while f"{safe_key}_{suffix}" in sanitized:
+                    suffix += 1
+                safe_key = f"{safe_key}_{suffix}"
             child_path = (
                 f"{path}.{key}" if isinstance(key, str) else f"{path}[{key!r}]"
             )
@@ -84,6 +91,21 @@ def _protect_json_value(
             )
         return sanitized
     return value
+
+
+def _contains_unsafe_json(value: object) -> bool:
+    """Detect raw unsafe strings anywhere in a decoded JSON payload."""
+    if isinstance(value, str):
+        return contains_unsafe_metadata(value)
+    if isinstance(value, (list, tuple)):
+        return any(_contains_unsafe_json(item) for item in value)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(key, str) and contains_unsafe_metadata(key):
+                return True
+            if _contains_unsafe_json(item):
+                return True
+    return False
 
 
 # Supported fact slots and the source-trust ladder, highest trust first.
@@ -120,6 +142,10 @@ class QuarantineMaskedValue(ValueError):
     """Raised when approval would apply a masked slot value."""
 
 
+class QuarantineUnsafePayload(ValueError):
+    """Raised when approval would apply a legacy payload with raw unsafe data."""
+
+
 class QuarantineAlreadyResolved(ValueError):
     """Raised when a quarantine item is no longer pending."""
 
@@ -128,6 +154,25 @@ def _reject_masked_value(payload: object):
     value = payload.get("slot_value") if isinstance(payload, dict) else None
     if isinstance(value, str) and REDACTION_MARKER in value:
         raise QuarantineMaskedValue("masked slot values cannot be approved")
+
+
+def _prepare_approval_payload(raw_payload: object) -> object:
+    """Reject hard blocks and raw legacy secrets before masking for approval."""
+    if isinstance(raw_payload, dict) and raw_payload.get("decision") == "block":
+        raise QuarantineBlocked("blocked writes cannot be approved")
+    if isinstance(raw_payload, dict):
+        raw_slot_value = raw_payload.get("slot_value")
+        if isinstance(raw_slot_value, str) and contains_unsafe_metadata(raw_slot_value):
+            raise QuarantineMaskedValue("masked slot values cannot be approved")
+    if _contains_unsafe_json(raw_payload):
+        raise QuarantineUnsafePayload(
+            "quarantine payload contains sensitive or blocked content"
+        )
+    payload = _protect_json_value(
+        raw_payload, reject_unsafe=False, path="payload"
+    )
+    _reject_masked_value(payload)
+    return payload
 
 
 class Store:
@@ -247,6 +292,11 @@ class Store:
         if not isinstance(source_ref, str) or not source_ref.strip():
             raise ValueError("source_ref must be a nonblank string")
         _check_safe_string(source_ref, "source ref")
+
+    @staticmethod
+    def _check_quarantine_item_id(item_id: int):
+        if type(item_id) is not int or not 0 < item_id < 2**63:
+            raise ValueError("quarantine item_id must be a positive SQLite integer ID")
 
     def append_audit_event(self, user_id: str, *, decision: str, risk_score: float) -> int:
         """Record only verdict metadata and return the event ID."""
@@ -490,8 +540,7 @@ class Store:
     def get_quarantine_item(self, item_id: int, *, user_id: str) -> dict | None:
         """Return one quarantine item for its owner."""
         owner_key = user_scope_key(user_id)
-        if type(item_id) is not int or not 0 < item_id < 2**63:
-            raise ValueError("quarantine item_id must be a positive SQLite integer ID")
+        self._check_quarantine_item_id(item_id)
         with self._connection() as db:
             row = db.execute(
                 "SELECT id, user_id, payload, status FROM quarantine_items "
@@ -517,8 +566,7 @@ class Store:
         owner_key = user_scope_key(user_id)
         if resolution not in ("approved", "rejected"):
             raise ValueError("resolution must be 'approved' or 'rejected'")
-        if type(item_id) is not int or not 0 < item_id < 2**63:
-            raise ValueError("quarantine item_id must be a positive SQLite integer ID")
+        self._check_quarantine_item_id(item_id)
         with self._connection() as db:
             row = db.execute(
                 "SELECT status, payload FROM quarantine_items WHERE id = ? AND user_id = ?",
@@ -529,10 +577,7 @@ class Store:
             if row["status"] != "pending":
                 raise QuarantineAlreadyResolved("quarantine item is already resolved")
             if resolution == "approved":
-                payload = _protect_json_value(
-                    json.loads(row["payload"]), reject_unsafe=False, path="payload"
-                )
-                _reject_masked_value(payload)
+                _prepare_approval_payload(json.loads(row["payload"]))
             db.execute(
                 "UPDATE quarantine_items SET status = ?, "
                 "resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
@@ -550,15 +595,20 @@ class Store:
         """
         owner_key = user_scope_key(user_id)
         with self._transaction():
-            item = self.get_quarantine_item(item_id, user_id=user_id)
-            if item is None:
+            self._check_quarantine_item_id(item_id)
+            with self._connection() as db:
+                row = db.execute(
+                    "SELECT status, payload FROM quarantine_items "
+                    "WHERE id = ? AND user_id = ?",
+                    (item_id, owner_key),
+                ).fetchone()
+            if row is None:
                 return None
-            if item["status"] != "pending":
+            if row["status"] != "pending":
                 raise QuarantineAlreadyResolved("quarantine item is already resolved")
-            payload = item["payload"]
-            if payload.get("decision") == "block":
-                raise QuarantineBlocked("blocked writes cannot be approved")
-            _reject_masked_value(payload)
+            payload = _prepare_approval_payload(json.loads(row["payload"]))
+            if not isinstance(payload, dict):
+                raise ValueError("quarantine payload must be an object")
             slot = payload.get("slot")
             value = payload.get("slot_value")
             source_class = payload["source_class"]

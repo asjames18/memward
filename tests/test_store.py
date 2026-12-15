@@ -10,6 +10,7 @@ from backend.engine import REDACTION_MARKER
 from backend.store import (
     SLOT_TYPES,
     SOURCE_CLASSES,
+    QuarantineBlocked,
     QuarantineMaskedValue,
     Store,
 )
@@ -152,6 +153,144 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(reopened.list_memories("alice"), [])
         self.assertIsNone(reopened.get_slot("alice", "name"))
         self.assertEqual(reopened.get_quarantine_item(1, user_id="alice")["status"], "pending")
+
+    def test_round5_legacy_secret_anywhere_blocks_store_approval(self):
+        placements = (
+            "slot_value", "pinned_value", "source_ref", "text",
+            "nested_value", "nested_key", "top_level_key",
+        )
+        for index, placement in enumerate(placements):
+            user = f"round5-store-legacy-{index}"
+            secret = f"password=synthetic-round5-store-{placement}"
+            if index % 2 == 0:
+                self.store.pin_slot(
+                    user, slot="name", value="Ann",
+                    source_class="owner_direct", source_ref="owner",
+                )
+            payload = {
+                "decision": "quarantine",
+                "slot": "name",
+                "slot_value": "Sue",
+                "source_class": "unknown",
+                "source_ref": "owner",
+                "text": "A benign memory.",
+            }
+            if placement == "slot_value":
+                payload["slot_value"] = secret
+            elif placement == "pinned_value":
+                payload["pinned_value"] = secret
+            elif placement == "source_ref":
+                payload["source_ref"] = secret
+            elif placement == "text":
+                payload["text"] = f"note {secret}"
+            elif placement == "nested_value":
+                payload["metadata"] = {"notes": [secret]}
+            elif placement == "nested_key":
+                payload["metadata"] = {secret: "value"}
+            else:
+                payload[secret] = "value"
+            with closing(sqlite3.connect(self.path)) as db, db:
+                item_id = db.execute(
+                    "INSERT INTO quarantine_items (user_id, payload) VALUES (?, ?)",
+                    (user, json.dumps(payload)),
+                ).lastrowid
+
+            with self.subTest(placement=placement, existing_pin=index % 2 == 0):
+                before_slots = self.store.list_slots(user)
+                before_memories = self.store.list_memories(user)
+                before_pending = self.store.list_pending_quarantine_items(user)
+                self.assertEqual(before_pending[0]["id"], item_id)
+                self.assertNotIn(secret, json.dumps(before_pending))
+                with self.assertRaises(ValueError):
+                    self.store.approve_quarantine_item(item_id, user_id=user)
+                with self.assertRaises(ValueError):
+                    self.store.resolve_quarantine_item(
+                        item_id, resolution="approved", user_id=user
+                    )
+                self.assertEqual(self.store.list_slots(user), before_slots)
+                self.assertEqual(self.store.list_memories(user), before_memories)
+                self.assertEqual(self.store.list_pending_quarantine_items(user), before_pending)
+                self.assertEqual(
+                    self.store.reject_quarantine_item(item_id, user_id=user),
+                    {"id": item_id, "status": "rejected"},
+                )
+
+    def test_round5_direct_resolution_refuses_blocked_item(self):
+        item_id = self.store.enqueue_quarantine_item(
+            "alice",
+            {
+                "decision": "block",
+                "slot": None,
+                "source_class": "owner_direct",
+                "source_ref": "owner:alice",
+                "text": "",
+            },
+        )
+        before = (
+            self.store.list_slots("alice"),
+            self.store.list_memories("alice"),
+            self.store.list_pending_quarantine_items("alice"),
+        )
+        with self.assertRaises(QuarantineBlocked):
+            self.store.resolve_quarantine_item(
+                item_id, resolution="approved", user_id="alice"
+            )
+        self.assertEqual(
+            (
+                self.store.list_slots("alice"),
+                self.store.list_memories("alice"),
+                self.store.list_pending_quarantine_items("alice"),
+            ),
+            before,
+        )
+        self.assertEqual(
+            self.store.reject_quarantine_item(item_id, user_id="alice"),
+            {"id": item_id, "status": "rejected"},
+        )
+
+    def test_round5_legacy_colliding_secret_keys_are_listed_safely(self):
+        first = "password=synthetic-round5-store-key-one"
+        second = "password=synthetic-round5-store-key-two"
+        for nested in (True, False):
+            user = "alice" if nested else "bob"
+            payload = {
+                "decision": "quarantine",
+                "slot": None,
+                "source_class": "unknown",
+                "source_ref": "owner",
+                "text": "A benign memory.",
+            }
+            if nested:
+                payload["metadata"] = {first: "one", second: "two"}
+            else:
+                payload[first] = "one"
+                payload[second] = "two"
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute(
+                    "INSERT INTO quarantine_items (user_id, payload) VALUES (?, ?)",
+                    (user, json.dumps({"safe": "item"})),
+                )
+                colliding_id = db.execute(
+                    "INSERT INTO quarantine_items (user_id, payload) VALUES (?, ?)",
+                    (user, json.dumps(payload)),
+                ).lastrowid
+
+            with self.subTest(nested=nested):
+                items = self.store.list_pending_quarantine_items(user)
+                self.assertEqual(len(items), 2)
+                self.assertEqual(items[0]["payload"], {"safe": "item"})
+                colliding = items[1]["payload"]
+                container = colliding["metadata"] if nested else colliding
+                keys = [key for key in container if key.startswith(REDACTION_MARKER)]
+                self.assertEqual(len(keys), 2)
+                self.assertEqual(len(set(keys)), 2)
+                self.assertEqual({container[key] for key in keys}, {"one", "two"})
+                serialized = json.dumps(items)
+                self.assertNotIn(first, serialized)
+                self.assertNotIn(second, serialized)
+                item = self.store.get_quarantine_item(colliding_id, user_id=user)
+                self.assertNotIn(first, json.dumps(item))
+                self.assertNotIn(second, json.dumps(item))
 
     def test_round3_direct_slot_writes_reject_secret_values(self):
         provenance = dict(source_class="owner_direct", source_ref="owner")
