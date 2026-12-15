@@ -20,21 +20,14 @@ return `503`.
 
 ## Nexus usage
 
-- December 15, 2026 — Day 1 firewall and HTTP endpoint built in the local Codex
-  session configured for Fireworks `nexus/auto`.
-- December 15, 2026 — Standalone SQLite storage and its tests built in a fresh
-  Nexus Auto Codex session connected to Fireworks with model `auto`. No live
-  MemWard classifier calls were made for the storage work.
-- December 15, 2026 — S2.1 provenance slots table built in a fresh Nexus Auto
-  Codex session (Fireworks, model `auto`). No live classifier calls.
-- December 15, 2026 — S3 write path and deterministic slot-provenance gate built
-  in Nexus Auto Codex sessions (Fireworks, model `auto`). The handoff log records
-  session `01a27abb-327b-7d62-9e32-e2ad0e1f8093` for both S2.1 and the initial S3
-  work. No live provider calls.
-- December 15, 2026 — S3 corrections and regression tests built through Nexus
-  Auto (Fireworks, model `auto`); the session ID reported by the environment was
-  `01a27abb-327b-7d62-9e32-e2ad0e1f8093`. Classifier paths were exercised with
-  mocked HTTP transports only; no live provider calls.
+- December 15, 2026 — Day 1 firewall and HTTP endpoint built in a Nexus Auto
+  Codex session configured for Fireworks `nexus/auto`.
+- December 15, 2026 — Standalone SQLite storage and provenance slots built in a
+  Nexus Auto Codex session (Fireworks, model `auto`). No live classifier calls.
+- December 15, 2026 — S3 write path, deterministic slot-provenance gate, and
+  corrections built in Nexus Auto Codex sessions (Fireworks, model `auto`).
+  Classifier paths were exercised with mocked HTTP transports only; no live
+  provider calls.
 
 ## Try it
 
@@ -105,13 +98,16 @@ The response adds `slot`, `slot_status`, and `source_class` to the verdict, plus
 `memory_id` (persisted write) or `quarantine_id` (queued item). Only `allow` and
 `redact` persist to the `memories` table (`redact` persists `redacted_text`).
 `quarantine` and `block` are saved to the quarantine queue with the pinned value,
-pinned source class, attempted value, and attempted source class. Hard-blocked
-items carry the same comparison fields (when resolvable) while storing no raw
-injection text, and attempted values that look like secrets are redacted. Every
-write verdict is audited with metadata only (`decision`, `risk_score`); the audit
-log never stores candidate text. Memory, pin, and audit writes (or queue and
-audit writes, or approval memory/pin/resolution) commit atomically; any storage
-failure rolls back and fails closed.
+pinned source class, attempted value, attempted source class, and source
+reference. Hard-blocked items carry the same comparison fields (when resolvable)
+while storing no raw injection text. Secret-shaped values and metadata are
+redacted in every quarantine payload field, including pinned values and source
+references. Secret-shaped explicit slot values or source references are
+quarantined before storage rather than pinned or persisted. Every write verdict
+is audited with metadata only (`decision`, `risk_score`); the audit log never
+stores candidate text. Memory, pin, and audit writes (or queue and audit writes,
+or approval memory/pin/resolution) commit atomically; any storage failure rolls
+back and fails closed.
 
 Supporting endpoints (user-scoped):
 
@@ -186,9 +182,11 @@ pending = store.list_pending_quarantine_items("user-42")
   Snapshots are immutable JSON copies; reads return `id` and `state` fields,
   or `None` if the ID is missing or belongs to another user. Pending items
   contain `id` and `payload` fields. Quarantine items also track `status`
-  (`pending`, `approved`, `rejected`); pending lists return only pending items,
-  and approval/rejection is scoped to the item owner. Use JSON values with string
-  object keys and finite numbers for state and payloads.
+  (`pending`, `approved`, `rejected`); pending lists return only pending items.
+  Single-item lookup, resolution, approval, and rejection all require a
+  `user_id` at the Store API and return `None` when the ID belongs to another
+  user. Use JSON values with string object keys and finite numbers for state and
+  payloads.
 - All operations are scoped to the supplied user ID. Use an opaque identifier,
   not candidate text or personal data. Scoping is not authentication.
   Auditing a verdict never stores text or enqueues anything; the write path

@@ -237,6 +237,36 @@ class StoreTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
 
+    def test_quarantine_item_operations_require_user_scope(self):
+        item_id = self.store.enqueue_quarantine_item(
+            "alice", {"decision": "quarantine", "slot": None}
+        )
+        with self.assertRaises(TypeError):
+            self.store.get_quarantine_item(item_id)
+        with self.assertRaises(TypeError):
+            self.store.resolve_quarantine_item(item_id, resolution="rejected")
+        with self.assertRaises(TypeError):
+            self.store.approve_quarantine_item(item_id)
+        with self.assertRaises(TypeError):
+            self.store.reject_quarantine_item(item_id)
+        for bad_user in ("", "   ", None):
+            with self.subTest(bad_user=bad_user):
+                with self.assertRaises(ValueError):
+                    self.store.get_quarantine_item(item_id, user_id=bad_user)
+                with self.assertRaises(ValueError):
+                    self.store.resolve_quarantine_item(
+                        item_id, resolution="rejected", user_id=bad_user
+                    )
+        self.assertIsNone(self.store.get_quarantine_item(item_id, user_id="bob"))
+        self.assertIsNone(self.store.resolve_quarantine_item(
+            item_id, resolution="rejected", user_id="bob"))
+        self.assertIsNone(self.store.approve_quarantine_item(item_id, user_id="bob"))
+        self.assertIsNone(self.store.reject_quarantine_item(item_id, user_id="bob"))
+        self.assertEqual(
+            self.store.get_quarantine_item(item_id, user_id="alice")["status"],
+            "pending",
+        )
+
     def test_legacy_quarantine_table_gains_status_columns(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         path = Path(directory) / "legacy.sqlite3"
@@ -256,4 +286,4 @@ class StoreTests(unittest.TestCase):
         self.assertTrue({"status", "resolved_at"} <= columns)
         self.assertEqual(store.list_pending_quarantine_items("alice"),
                          [{"id": 1, "payload": "legacy"}])
-        self.assertEqual(store.get_quarantine_item(1)["status"], "pending")
+        self.assertEqual(store.get_quarantine_item(1, user_id="alice")["status"], "pending")

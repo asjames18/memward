@@ -373,18 +373,17 @@ class Store:
                 (user_id,),
             )]
 
-    def get_quarantine_item(self, item_id: int, *, user_id: str | None = None) -> dict | None:
-        """Return one quarantine item, optionally scoped to its owner."""
+    def get_quarantine_item(self, item_id: int, *, user_id: str) -> dict | None:
+        """Return one quarantine item for its owner."""
+        self._check_user_id(user_id)
         if type(item_id) is not int or not 0 < item_id < 2**63:
             raise ValueError("quarantine item_id must be a positive SQLite integer ID")
-        query = "SELECT id, user_id, payload, status FROM quarantine_items WHERE id = ?"
-        params: list = [item_id]
-        if user_id is not None:
-            self._check_user_id(user_id)
-            query += " AND user_id = ?"
-            params.append(user_id)
         with self._connection() as db:
-            row = db.execute(query, params).fetchone()
+            row = db.execute(
+                "SELECT id, user_id, payload, status FROM quarantine_items "
+                "WHERE id = ? AND user_id = ?",
+                (item_id, user_id),
+            ).fetchone()
         if row is None:
             return None
         return {
@@ -395,33 +394,28 @@ class Store:
         }
 
     def resolve_quarantine_item(self, item_id: int, *, resolution: str,
-                                user_id: str | None = None) -> dict | None:
-        """Mark a pending item approved or rejected; None if missing for this owner."""
+                                user_id: str) -> dict | None:
+        """Mark one user's pending item approved or rejected; None if missing."""
+        self._check_user_id(user_id)
         if resolution not in ("approved", "rejected"):
             raise ValueError("resolution must be 'approved' or 'rejected'")
         if type(item_id) is not int or not 0 < item_id < 2**63:
             raise ValueError("quarantine item_id must be a positive SQLite integer ID")
-        query = "SELECT status FROM quarantine_items WHERE id = ?"
-        params: list = [item_id]
-        if user_id is not None:
-            self._check_user_id(user_id)
-            query += " AND user_id = ?"
-            params.append(user_id)
         with self._connection() as db:
-            row = db.execute(query, params).fetchone()
+            row = db.execute(
+                "SELECT status FROM quarantine_items WHERE id = ? AND user_id = ?",
+                (item_id, user_id),
+            ).fetchone()
             if row is None:
                 return None
             if row["status"] != "pending":
                 raise QuarantineAlreadyResolved("quarantine item is already resolved")
-            update = (
+            db.execute(
                 "UPDATE quarantine_items SET status = ?, "
-                "resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?"
+                "resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
+                "WHERE id = ? AND user_id = ?",
+                (resolution, item_id, user_id),
             )
-            uparams: list = [resolution, item_id]
-            if user_id is not None:
-                update += " AND user_id = ?"
-                uparams.append(user_id)
-            db.execute(update, uparams)
         return {"id": item_id, "status": resolution}
 
     def approve_quarantine_item(self, item_id: int, *, user_id: str) -> dict | None:

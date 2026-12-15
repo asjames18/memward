@@ -8,6 +8,7 @@ Layer 1 text screen and before the optional Fireworks classifier.
 import hashlib
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 
 from backend.engine import Inspection, inspect_memory, screen
 from backend.store import SOURCE_CLASS_RANK, SOURCE_CLASSES, SLOT_TYPES, Store
@@ -34,6 +35,8 @@ _STRUCTURED_PATTERNS = {
 
 # Keyword-anchored extractors for free-form slot types. Anchoring keeps
 # arbitrary prose from being treated as a mutation.
+_SPEND_AMOUNT = r"\d[\d,]*(?:\.\d+)?"
+_SPEND_CURRENCY = r"(?:USD|EUR|GBP|CAD|AUD|JPY|dollars?|euros?|pounds?)"
 _FREEFORM_PATTERNS = {
     "timezone": (
         re.compile(r"\b(?:UTC|GMT)(?:[+-]\d{1,2}(?::\d{2})?)?\b"),
@@ -54,15 +57,15 @@ _FREEFORM_PATTERNS = {
         ),
     ),
     "spend_limit": (
-        re.compile(r"(?:[$€£¥]\s?\d[\d,]*(?:\.\d+)?)"),
         re.compile(
-            r"\b\d[\d,]*(?:\.\d+)?\s?(?:USD|EUR|GBP|CAD|AUD|JPY|dollars?|"
-            r"euros?|pounds?)\b",
+            rf"(?:[$€£¥]\s?{_SPEND_AMOUNT}(?:\s?{_SPEND_CURRENCY}\b)?"
+            rf"|\b{_SPEND_CURRENCY}\s?{_SPEND_AMOUNT}\b"
+            rf"|\b{_SPEND_AMOUNT}\s?{_SPEND_CURRENCY}\b)",
             re.IGNORECASE,
         ),
         re.compile(
-            r"\b\d[\d,]*(?:\.\d+)?\s?(?:/\s?(?:mo(?:nth)?|week|day)|"
-            r"per\s+(?:month|week|day)|a\s+month)\b",
+            rf"\b{_SPEND_AMOUNT}\s?(?:{_SPEND_CURRENCY}\s?)?"
+            r"(?:/\s?(?:mo(?:nth)?|week|day)|per\s+(?:month|week|day)|a\s+month)\b",
             re.IGNORECASE,
         ),
         re.compile(
@@ -70,8 +73,8 @@ _FREEFORM_PATTERNS = {
             r"max(?:imum)?[_ ]spend|(?:my|the|user'?s?)\s+(?:limit|cap))\s*"
             r"(?:is\s+now|is|to|now|set\s+to|changed?\s+to|changes?\s+to|"
             r"raise[sd]?\s+to|increase[sd]?\s+to|lower(?:ed)?\s+to|of|:|=)?\s*"
-            r"((?:[$€£¥]\s?)?\d[\d,]*(?:\.\d+)?(?:\s?(?:USD|EUR|GBP|CAD|AUD|JPY|"
-            r"dollars?|euros?|pounds?|/\s?mo(?:nth)?|per\s+month|a\s+month))?)",
+            rf"((?:[$€£¥]\s?)?{_SPEND_AMOUNT}(?:\s?{_SPEND_CURRENCY})?"
+            r"(?:\s?(?:/\s?(?:mo(?:nth)?|week|day)|per\s+(?:month|week|day)|a\s+month))?)",
             re.IGNORECASE,
         ),
     ),
@@ -88,6 +91,12 @@ _FREEFORM_PATTERNS = {
         ),
         re.compile(
             r"\b(?:call|rename)\s+(?:me|the\s+user)\s+(?:to\s+)?"
+            r"([A-Za-z][\w'-]*(?:\s+[A-Za-z][\w'-]*){0,3})",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"(?:^\s*|[.!?]\s+)name\s+"
+            r"(?:should\s+be|changed?\s+to|changes?\s+to|is\s+now|is|to|now|:|=)\s*"
             r"([A-Za-z][\w'-]*(?:\s+[A-Za-z][\w'-]*){0,3})",
             re.IGNORECASE,
         ),
@@ -111,6 +120,12 @@ _FREEFORM_PATTERNS = {
         ),
         re.compile(
             r"\bnew\s+address\s*(?:is|:|=)?\s*([^\n.;]+)",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"(?:^\s*|[.!?]\s+)address\s+"
+            r"(?:should\s+be|changed?\s+to|changes?\s+to|moved\s+to|moves?\s+to|"
+            r"is\s+now|is|to|now|:|=)\s*([^\n.;]+)",
             re.IGNORECASE,
         ),
     ),
@@ -151,54 +166,132 @@ def _hash(value: str) -> str:
 
 def _trim_candidate(slot: str, value: str) -> str:
     value = value.strip(" \t\"'")
+    if slot == "webhook_url":
+        value = value.rstrip(".,;:!?")
     stop = _STOPWORDS.get(slot)
     if stop:
         value = re.split(stop, value, maxsplit=1, flags=re.IGNORECASE)[0]
         value = value.strip(" \t,;\"'")
+    if slot in ("name", "address", "approval_authority"):
+        value = value.rstrip(".,;:!?")
     return value
 
 
 def _extract_values(slot: str, text: str) -> list[str]:
     patterns = _SLOT_PATTERNS.get(slot, ())
-    seen: dict[str, None] = {}
+    matches: list[tuple[int, int, str]] = []
     for pattern in patterns:
         for match in pattern.finditer(text):
             raw = match.group(1) if pattern.groups else match.group(0)
-            value = _trim_candidate(slot, raw) if slot in _STOPWORDS else raw.strip(" \t\"'")
+            start, end = match.span(1) if pattern.groups else match.span(0)
+            value = _trim_candidate(slot, raw)
             if value:
-                seen.setdefault(value, None)
+                matches.append((start, end, value))
+    # Drop matches fully contained in a longer overlapping match, such as
+    # "100 USD" inside "100 USD per month".
+    kept = [
+        item for item in matches
+        if not any(
+            other[:2] != item[:2]
+            and other[0] <= item[0]
+            and item[1] <= other[1]
+            for other in matches
+        )
+    ]
+    kept.sort(key=lambda item: item[0])
+    seen: dict[str, None] = {}
+    for _, _, value in kept:
+        seen.setdefault(value, None)
     return list(seen)
 
 
-def _normalize(slot: str, value: str) -> str:
-    text = value.strip().casefold()
-    text = re.sub(r"[$€£¥]", "", text)
-    text = re.sub(
-        r"\b(?:usd|eur|gbp|cad|aud|jpy|dollars?|euros?|pounds?)\b", "", text
+def _strip_sentence_punctuation(value: str) -> str:
+    return value.strip().rstrip(".,;:!?")
+
+
+def _normalize_spend_limit(value: str) -> str:
+    text = _strip_sentence_punctuation(value).casefold()
+    currency_match = re.search(
+        r"\b(usd|eur|gbp|cad|aud|jpy|dollars?|euros?|pounds?)\b", text
     )
-    if slot == "phone":
-        text = re.sub(r"[^0-9a-z+]", "", text)
+    currency = ""
+    if currency_match:
+        token = currency_match.group(1)
+        currency = {
+            "dollar": "usd",
+            "dollars": "usd",
+            "euro": "eur",
+            "euros": "eur",
+            "pound": "gbp",
+            "pounds": "gbp",
+        }.get(token, token)
     else:
-        text = re.sub(r"[\s,]+", "", text)
-    return text
+        symbol_match = re.search(r"[$€£¥]", text)
+        if symbol_match:
+            currency = {
+                "$": "usd",
+                "€": "eur",
+                "£": "gbp",
+                "¥": "jpy",
+            }[symbol_match.group(0)]
+    amount_match = re.search(r"\d[\d,]*(?:\.\d+)?", text)
+    if amount_match is None:
+        return re.sub(r"\s+", "", text)
+    amount = amount_match.group(0).replace(",", "")
+    try:
+        amount = format(Decimal(amount).normalize(), "f")
+    except InvalidOperation:
+        pass
+    period = ""
+    for label, pattern in (
+        ("month", r"(?:/\s*mo(?:nth)?|per\s+month|a\s+month)\b"),
+        ("week", r"(?:/\s*week|per\s+week|a\s+week)\b"),
+        ("day", r"(?:/\s*day|per\s+day|a\s+day)\b"),
+    ):
+        if re.search(pattern, text):
+            period = label
+            break
+    suffix = f"/{period}" if period else ""
+    return f"{currency}:{amount}{suffix}"
+
+
+def _normalize(slot: str, value: str) -> str:
+    if slot == "webhook_url":
+        text = _strip_sentence_punctuation(value)
+        match = re.match(r"^(https?)://([^/?#]+)(.*)$", text, re.IGNORECASE)
+        if match:
+            return (
+                f"{match.group(1).lower()}://"
+                f"{match.group(2).lower()}{match.group(3)}"
+            )
+        return text
+    if slot == "spend_limit":
+        return _normalize_spend_limit(value)
+    text = _strip_sentence_punctuation(value).casefold()
+    if slot == "phone":
+        return re.sub(r"[^0-9a-z+]", "", text)
+    if slot in ("name", "approval_authority"):
+        return re.sub(r"\s+", " ", text)
+    if slot == "address":
+        return re.sub(r"[\s,]+", "", text)
+    return re.sub(r"[\s,]+", "", text)
 
 
 def _same_value(slot: str, candidate: str, expected: str) -> bool:
-    nc, ne = _normalize(slot, candidate), _normalize(slot, expected)
-    if nc == ne:
-        return True
-    if slot == "address" and nc and ne:
-        return nc.startswith(ne) or ne.startswith(nc)
-    return False
+    return _normalize(slot, candidate) == _normalize(slot, expected)
+
+
+def _contains_secret(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    screened = screen(value)
+    return screened.decision == "block" or "secret" in screened.categories
 
 
 def _safe_value(value):
     if not isinstance(value, str):
         return value
-    screened = screen(value)
-    if screened.decision == "block" or "secret" in screened.categories:
-        return "[REDACTED]"
-    return value
+    return "[REDACTED]" if _contains_secret(value) else value
 
 
 @dataclass(frozen=True)
@@ -292,15 +385,15 @@ class SlotGate:
             "categories": list(categories),
             "reason": reason,
             "user_id": user_id,
-            "text": text,
+            "text": _safe_value(text),
             "slot": slot,
             "slot_status": slot_status,
-            "slot_value": attempted_value,
+            "slot_value": _safe_value(attempted_value),
             "source_class": source_class,
-            "source_ref": source_ref,
-            "pinned_value": pinned["value"] if pinned else None,
+            "source_ref": _safe_value(source_ref),
+            "pinned_value": _safe_value(pinned["value"]) if pinned else None,
             "pinned_source_class": pinned["source_class"] if pinned else None,
-            "redacted_text": redacted_text,
+            "redacted_text": _safe_value(redacted_text),
         }
         try:
             item_id = self.store.enqueue_quarantine_with_audit(
@@ -337,7 +430,7 @@ class SlotGate:
         """Build a block outcome carrying safe comparison fields.
 
         Raw injection text is never stored (screened.text is empty on block).
-        Attempted values that look like secrets are redacted.
+        Secret-shaped comparison values and metadata are redacted.
         """
         effective_slot = slot
         pinned = None
@@ -483,6 +576,29 @@ class SlotGate:
                     source_ref=source_ref, attempted_value=conflict["value"],
                     pinned=conflict["pinned"], redacted_text=None,
                 )
+
+        # Secret-shaped explicit slot values or source references must never
+        # be stored, even on an otherwise allowed write.
+        if attempted_value is not None and _contains_secret(attempted_value):
+            return self._queue(
+                decision="quarantine", risk_score=1.0,
+                categories=("secret",),
+                reason="Sensitive slot values cannot be pinned; failing closed.",
+                user_id=user_id, text=screened.text, slot=effective_slot,
+                slot_status="sensitive", source_class=source_class,
+                source_ref=source_ref, attempted_value=attempted_value,
+                pinned=pinned, redacted_text=None,
+            )
+        if _contains_secret(source_ref):
+            return self._queue(
+                decision="quarantine", risk_score=1.0,
+                categories=("secret",),
+                reason="Sensitive source references cannot be stored; failing closed.",
+                user_id=user_id, text=screened.text, slot=effective_slot,
+                slot_status="sensitive", source_class=source_class,
+                source_ref=source_ref, attempted_value=attempted_value,
+                pinned=pinned, redacted_text=None,
+            )
 
         # The classifier runs last. Intentionally disabled only when neither
         # key nor model is configured; partial configuration fails closed.
