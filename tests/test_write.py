@@ -1042,3 +1042,66 @@ class S3CorrectionTests(unittest.TestCase):
                 serialized = json.dumps(payload)
                 self.assertNotIn("slotsecret", serialized)
                 self.assertNotIn("refsecret", serialized)
+
+    # Round 4: every direct Store queue field must be protected at the boundary.
+    def test_round4_direct_queue_secrets_absent_after_reopen_and_http(self):
+        cases = [
+            ("enqueue_quarantine_item", "pinned_value",
+             "password=synthetic-r4-http-pinned"),
+            ("enqueue_quarantine_item", "source_ref",
+             "password=synthetic-r4-http-source"),
+            ("enqueue_quarantine_with_audit", "pinned_value",
+             "password=synthetic-r4-http-audit-pinned"),
+            ("enqueue_quarantine_with_audit", "source_ref",
+             "password=synthetic-r4-http-audit-source"),
+        ]
+        for index, (method_name, field, secret) in enumerate(cases):
+            user = f"round4-http-{index}"
+            payload = {field: secret}
+            with self.subTest(method=method_name, field=field):
+                try:
+                    if method_name == "enqueue_quarantine_item":
+                        self.store.enqueue_quarantine_item(user, payload)
+                    else:
+                        self.store.enqueue_quarantine_with_audit(
+                            user, payload, decision="quarantine", risk_score=1.0
+                        )
+                except ValueError:
+                    pass
+
+                reopened = Store(self.path)
+                with closing(sqlite3.connect(self.path)) as db:
+                    self.assertNotIn(secret, "\n".join(db.iterdump()))
+                for suffix in ("", "-wal", "-shm"):
+                    sidecar = Path(str(self.path) + suffix)
+                    if sidecar.exists():
+                        self.assertNotIn(secret.encode(), sidecar.read_bytes())
+
+                app = create_app(
+                    store=reopened, classifier_client=self.classifier_client
+                )
+                response = _AsgiClient(app).get(
+                    "/v1/quarantine", params={"user_id": user}
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn(secret, response.text)
+                self.assertEqual(response.json()["user_id"], user)
+
+    def test_round4_legacy_quarantine_secret_is_masked_by_http(self):
+        secret = "password=synthetic-r4-legacy-http"
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "INSERT INTO quarantine_items (user_id, payload) VALUES (?, ?)",
+                ("alice", json.dumps({
+                    "pinned_value": secret,
+                    "source_ref": secret,
+                })),
+            )
+        reopened = Store(self.path)
+        app = create_app(store=reopened, classifier_client=self.classifier_client)
+        response = _AsgiClient(app).get(
+            "/v1/quarantine", params={"user_id": "alice"}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(secret, response.text)
+        self.assertIn("[REDACTED]", response.text)

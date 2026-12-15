@@ -24,21 +24,66 @@ def user_scope_key(user_id: str) -> str:
     return user_id
 
 
-def _redact_owner_in_payload(payload: object, user_id: str) -> object:
-    """Remove copies of a sensitive owner from caller-supplied JSON."""
-    if isinstance(payload, str):
-        return payload.replace(user_id, REDACTION_MARKER)
-    if isinstance(payload, (list, tuple)):
-        return [_redact_owner_in_payload(item, user_id) for item in payload]
-    if isinstance(payload, dict):
+def _check_safe_string(value: str, label: str):
+    """Reject secrets and blocked signatures at scalar Store boundaries."""
+    if contains_unsafe_metadata(value):
+        raise ValueError(f"{label} contains sensitive or blocked content")
+
+
+def _protect_json_value(
+    value: object,
+    *,
+    owner_id: str | None = None,
+    reject_unsafe: bool = True,
+    path: str = "payload",
+) -> object:
+    """Recursively redact or reject sensitive strings in JSON-like values.
+
+    Write boundaries use ``reject_unsafe=True`` so raw secrets never reach
+    SQLite. Read boundaries use ``reject_unsafe=False`` to mask legacy rows.
+    Copies of a secret-shaped owner ID are redacted rather than rejected,
+    because the owner is already mapped to a hashed scope key.
+    """
+    if isinstance(value, str):
+        if owner_id is not None and value == owner_id:
+            return REDACTION_MARKER
+        if contains_unsafe_metadata(value):
+            if reject_unsafe:
+                field = path.rsplit(".", 1)[-1].replace("_", " ")
+                raise ValueError(f"{field} contains sensitive or blocked content")
+            return REDACTION_MARKER
+        if owner_id is not None and owner_id in value:
+            return value.replace(owner_id, REDACTION_MARKER)
+        return value
+    if isinstance(value, (list, tuple)):
+        return [
+            _protect_json_value(
+                item, owner_id=owner_id, reject_unsafe=reject_unsafe,
+                path=f"{path}[{index}]",
+            )
+            for index, item in enumerate(value)
+        ]
+    if isinstance(value, dict):
         sanitized = {}
-        for key, value in payload.items():
-            safe_key = _redact_owner_in_payload(key, user_id)
+        for key, item in value.items():
+            if isinstance(key, str):
+                safe_key = _protect_json_value(
+                    key, owner_id=owner_id, reject_unsafe=reject_unsafe,
+                    path=f"{path} key",
+                )
+            else:
+                safe_key = key
             if safe_key in sanitized:
                 raise ValueError("quarantine payload keys collide after redaction")
-            sanitized[safe_key] = _redact_owner_in_payload(value, user_id)
+            child_path = (
+                f"{path}.{key}" if isinstance(key, str) else f"{path}[{key!r}]"
+            )
+            sanitized[safe_key] = _protect_json_value(
+                item, owner_id=owner_id, reject_unsafe=reject_unsafe,
+                path=child_path,
+            )
         return sanitized
-    return payload
+    return value
 
 
 # Supported fact slots and the source-trust ladder, highest trust first.
@@ -195,13 +240,13 @@ class Store:
     def _check_slot_value(value: str):
         if not isinstance(value, str) or not value.strip():
             raise ValueError("slot value must be a nonblank string")
-        if contains_unsafe_metadata(value):
-            raise ValueError("slot value contains sensitive or blocked content")
+        _check_safe_string(value, "slot value")
 
     @staticmethod
     def _check_source_ref(source_ref: str):
         if not isinstance(source_ref, str) or not source_ref.strip():
             raise ValueError("source_ref must be a nonblank string")
+        _check_safe_string(source_ref, "source ref")
 
     def append_audit_event(self, user_id: str, *, decision: str, risk_score: float) -> int:
         """Record only verdict metadata and return the event ID."""
@@ -227,7 +272,13 @@ class Store:
     def save_snapshot(self, user_id: str, state: object) -> int:
         """Save a new JSON snapshot; never update an existing one."""
         owner_key = user_scope_key(user_id)
-        encoded = json.dumps(state, allow_nan=False)
+        protected_state = _protect_json_value(
+            state,
+            owner_id=user_id if owner_key != user_id else None,
+            reject_unsafe=True,
+            path="snapshot",
+        )
+        encoded = json.dumps(protected_state, allow_nan=False)
         with self._connection() as db:
             return db.execute(
                 "INSERT INTO snapshots (user_id, state) VALUES (?, ?)", (owner_key, encoded)
@@ -242,16 +293,25 @@ class Store:
                 "SELECT id, state FROM snapshots WHERE user_id = ? AND id = ?",
                 (owner_key, snapshot_id),
             ).fetchone()
-        return None if row is None else {"id": row["id"], "state": json.loads(row["state"])}
+        if row is None:
+            return None
+        return {
+            "id": row["id"],
+            "state": _protect_json_value(
+                json.loads(row["state"]), reject_unsafe=False, path="snapshot"
+            ),
+        }
 
     def enqueue_quarantine_item(self, user_id: str, payload: object) -> int:
         """Explicitly save a pending JSON payload and return its ID."""
         owner_key = user_scope_key(user_id)
-        if isinstance(payload, dict) and contains_unsafe_metadata(payload.get("slot_value")):
-            raise ValueError("slot value contains sensitive or blocked content")
-        if owner_key != user_id:
-            payload = _redact_owner_in_payload(payload, user_id)
-        encoded = json.dumps(payload, allow_nan=False)
+        protected_payload = _protect_json_value(
+            payload,
+            owner_id=user_id if owner_key != user_id else None,
+            reject_unsafe=True,
+            path="payload",
+        )
+        encoded = json.dumps(protected_payload, allow_nan=False)
         with self._connection() as db:
             return db.execute(
                 "INSERT INTO quarantine_items (user_id, payload) VALUES (?, ?)",
@@ -261,11 +321,19 @@ class Store:
     def list_pending_quarantine_items(self, user_id: str) -> list[dict]:
         owner_key = user_scope_key(user_id)
         with self._connection() as db:
-            return [{"id": row["id"], "payload": json.loads(row["payload"])} for row in db.execute(
-                "SELECT id, payload FROM quarantine_items "
-                "WHERE user_id = ? AND status = 'pending' ORDER BY id",
-                (owner_key,),
-            )]
+            return [
+                {
+                    "id": row["id"],
+                    "payload": _protect_json_value(
+                        json.loads(row["payload"]), reject_unsafe=False, path="payload"
+                    ),
+                }
+                for row in db.execute(
+                    "SELECT id, payload FROM quarantine_items "
+                    "WHERE user_id = ? AND status = 'pending' ORDER BY id",
+                    (owner_key,),
+                )
+            ]
 
     def enqueue_quarantine_with_audit(self, user_id: str, payload: object, *,
                                       decision: str, risk_score: float) -> int:
@@ -362,6 +430,7 @@ class Store:
         owner_key = user_scope_key(user_id)
         if not isinstance(text, str) or not text.strip():
             raise ValueError("memory text must be a nonblank string")
+        _check_safe_string(text, "memory text")
         if slot is not None:
             self._check_slot(slot)
         self._check_source_class(source_class)
@@ -433,8 +502,12 @@ class Store:
             return None
         return {
             "id": row["id"],
-            "user_id": row["user_id"],
-            "payload": json.loads(row["payload"]),
+            "user_id": _protect_json_value(
+                row["user_id"], reject_unsafe=False, path="user_id"
+            ),
+            "payload": _protect_json_value(
+                json.loads(row["payload"]), reject_unsafe=False, path="payload"
+            ),
             "status": row["status"],
         }
 
@@ -456,7 +529,10 @@ class Store:
             if row["status"] != "pending":
                 raise QuarantineAlreadyResolved("quarantine item is already resolved")
             if resolution == "approved":
-                _reject_masked_value(json.loads(row["payload"]))
+                payload = _protect_json_value(
+                    json.loads(row["payload"]), reject_unsafe=False, path="payload"
+                )
+                _reject_masked_value(payload)
             db.execute(
                 "UPDATE quarantine_items SET status = ?, "
                 "resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "

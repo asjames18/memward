@@ -104,10 +104,15 @@ while storing no raw injection text. Secret-shaped values and metadata are
 redacted in every quarantine payload field, including pinned values and source
 references. Secret-shaped explicit slot values or source references are
 quarantined before storage rather than pinned or persisted. Direct Store writes
-also reject secret-shaped slot values. Every write verdict is audited with metadata only (`decision`, `risk_score`); the audit log never
-stores candidate text. Memory, pin, and audit writes (or queue and audit writes,
-or approval memory/pin/resolution) commit atomically; any storage failure rolls
-back and fails closed.
+enforce the same rule at the shared persistence boundary: secret-shaped strings
+in any quarantine payload field (including pinned values, source references,
+text, nested values, and keys) are rejected, while already-masked comparison
+values remain storable. Direct slot, memory, and snapshot writes also reject
+secret-shaped content, and quarantine reads mask any legacy raw values. Every
+write verdict is audited with metadata only (`decision`, `risk_score`); the
+audit log never stores candidate text. Memory, pin, and audit writes (or queue
+and audit writes, or approval memory/pin/resolution) commit atomically; any
+storage failure rolls back and fails closed.
 
 Secret-shaped user IDs are mapped to distinct SHA-256 owner keys in Store records
 and responses, including quarantine and audit. Lookups still take the original
@@ -194,7 +199,9 @@ pending = store.list_pending_quarantine_items("user-42")
   Single-item lookup, resolution, approval, and rejection all require a
   `user_id` at the Store API and return `None` when the ID belongs to another
   user. Use JSON values with string object keys and finite numbers for state and
-  payloads.
+  payloads. Secret-shaped strings are rejected when writing snapshots,
+  quarantine payloads, memories, slots, and source references; reads mask
+  legacy raw quarantine or snapshot values.
 - All operations are scoped to the supplied user ID. Use an opaque identifier,
   not candidate text or personal data. Scoping is not authentication.
   Auditing a verdict never stores text or enqueues anything; the write path

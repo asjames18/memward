@@ -1,11 +1,18 @@
 import hashlib
+import json
 import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
 
-from backend.store import SLOT_TYPES, SOURCE_CLASSES, Store
+from backend.engine import REDACTION_MARKER
+from backend.store import (
+    SLOT_TYPES,
+    SOURCE_CLASSES,
+    QuarantineMaskedValue,
+    Store,
+)
 
 
 class StoreTests(unittest.TestCase):
@@ -13,6 +20,138 @@ class StoreTests(unittest.TestCase):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.path = Path(directory) / "memward.sqlite3"
         self.store = Store(self.path)
+
+    def _assert_not_persisted(self, marker: str):
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertNotIn(marker, "\n".join(db.iterdump()))
+        for suffix in ("", "-wal", "-shm"):
+            sidecar = Path(str(self.path) + suffix)
+            if sidecar.exists():
+                self.assertNotIn(marker.encode(), sidecar.read_bytes())
+
+    def test_round4_direct_queue_protects_all_payload_fields(self):
+        cases = [
+            ("pinned_value", "password=synthetic-round4-pinned-value"),
+            ("source_ref", "password=synthetic-round4-source-ref"),
+            ("slot_value", "password=synthetic-round4-slot-value"),
+            ("text", "note password=synthetic-round4-text"),
+            ("nested", {"metadata": {"notes": ["password=synthetic-round4-nested"]}}),
+            ("key", {"password=synthetic-round4-key": "value"}),
+        ]
+        for method_name in ("enqueue_quarantine_item", "enqueue_quarantine_with_audit"):
+            for field, value in cases:
+                payload = value if isinstance(value, dict) else {field: value}
+                marker = "synthetic-round4"
+                user = f"round4-{method_name}-{field}"
+                with self.subTest(method=method_name, field=field):
+                    before_queue = len(self.store.list_pending_quarantine_items(user))
+                    before_audit = len(self.store.list_audit_events(user))
+                    try:
+                        if method_name == "enqueue_quarantine_item":
+                            item_id = self.store.enqueue_quarantine_item(user, payload)
+                        else:
+                            item_id = self.store.enqueue_quarantine_with_audit(
+                                user, payload, decision="quarantine", risk_score=1.0
+                            )
+                    except ValueError:
+                        item_id = None
+
+                    reopened = Store(self.path)
+                    items = reopened.list_pending_quarantine_items(user)
+                    self.assertNotIn(marker, json.dumps(items))
+                    self._assert_not_persisted(marker)
+                    if item_id is None:
+                        self.assertEqual(len(items), before_queue)
+                        self.assertEqual(len(reopened.list_audit_events(user)), before_audit)
+                    else:
+                        self.assertEqual(len(items), before_queue + 1)
+                        self.assertIn(REDACTION_MARKER, json.dumps(items))
+                        self.assertNotIn(
+                            marker,
+                            json.dumps(reopened.get_quarantine_item(item_id, user_id=user)),
+                        )
+                        if method_name == "enqueue_quarantine_with_audit":
+                            self.assertEqual(len(reopened.list_audit_events(user)), before_audit + 1)
+
+    def test_round4_masked_comparisons_remain_storable(self):
+        payload = {
+            "decision": "quarantine",
+            "pinned_value": REDACTION_MARKER,
+            "slot_value": REDACTION_MARKER,
+            "source_ref": REDACTION_MARKER,
+            "text": "",
+        }
+        item_id = self.store.enqueue_quarantine_item("alice", payload)
+        reopened = Store(self.path)
+        self.assertEqual(
+            reopened.get_quarantine_item(item_id, user_id="alice")["payload"], payload
+        )
+
+    def test_round4_every_store_write_path_rejects_secret_strings(self):
+        secret = "password=synthetic-round4-store-write"
+        with self.assertRaisesRegex(ValueError, "slot value"):
+            self.store.pin_slot(
+                "alice", slot="name", value=secret,
+                source_class="owner_direct", source_ref="owner:alice",
+            )
+        with self.assertRaisesRegex(ValueError, "source ref"):
+            self.store.pin_slot(
+                "alice", slot="name", value="Ann",
+                source_class="owner_direct", source_ref=f"owner:{secret}",
+            )
+        with self.assertRaisesRegex(ValueError, "memory text"):
+            self.store.save_memory(
+                "alice", text=f"note {secret}", slot=None,
+                source_class="owner_direct", source_ref="owner:alice",
+            )
+        with self.assertRaisesRegex(ValueError, "source ref"):
+            self.store.save_memory(
+                "alice", text="A benign memory.", slot=None,
+                source_class="owner_direct", source_ref=secret,
+            )
+        for case in (
+            dict(text=f"note {secret}", slot="name", slot_value="Ann",
+                 source_ref="owner:alice"),
+            dict(text="A benign memory.", slot="name", slot_value="Ann",
+                 source_ref=secret),
+        ):
+            with self.subTest(case=case):
+                with self.assertRaises(ValueError):
+                    self.store.commit_allowed_write(
+                        "alice", source_class="owner_direct",
+                        decision="allow", risk_score=0, **case,
+                    )
+                self.assertEqual(self.store.list_memories("alice"), [])
+                self.assertEqual(self.store.list_slots("alice"), [])
+                self.assertEqual(self.store.list_audit_events("alice"), [])
+        for state in ({"note": [secret]}, {secret: "value"}):
+            with self.subTest(state=state), self.assertRaises(ValueError):
+                self.store.save_snapshot("alice", state)
+        self.store.append_audit_event(secret, decision="quarantine", risk_score=1)
+        self.assertEqual(len(self.store.list_audit_events(secret)), 1)
+        self._assert_not_persisted(secret)
+
+    def test_round4_legacy_raw_slot_value_is_masked_and_unapprovable(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "INSERT INTO quarantine_items (user_id, payload) VALUES (?, ?)",
+                ("alice", json.dumps({
+                    "decision": "quarantine",
+                    "slot": "name",
+                    "slot_value": "password=synthetic-round4-legacy",
+                    "source_class": "unknown",
+                    "source_ref": "owner:alice",
+                    "text": "A benign memory.",
+                })),
+            )
+        reopened = Store(self.path)
+        item = reopened.get_quarantine_item(1, user_id="alice")
+        self.assertEqual(item["payload"]["slot_value"], REDACTION_MARKER)
+        with self.assertRaises(QuarantineMaskedValue):
+            reopened.approve_quarantine_item(1, user_id="alice")
+        self.assertEqual(reopened.list_memories("alice"), [])
+        self.assertIsNone(reopened.get_slot("alice", "name"))
+        self.assertEqual(reopened.get_quarantine_item(1, user_id="alice")["status"], "pending")
 
     def test_round3_direct_slot_writes_reject_secret_values(self):
         provenance = dict(source_class="owner_direct", source_ref="owner")
