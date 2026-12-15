@@ -1,16 +1,22 @@
 # MemWard
 
-MemWard inspects candidate long-term memory writes before they persist. It returns
-`allow`, `redact`, `quarantine`, or `block`; the caller enforces the verdict.
+MemWard is a write-time gate for AI agent memory. It pins each fact slot to the
+source that established it and quarantines any write that cannot prove trusted
+provenance. Verdicts are `allow`, `redact`, `quarantine`, or `block`.
 
 ## Setup
 
 Requires Python 3.11+. In a virtual environment, run `python -m pip install -e .`.
-Start the server from the project root:
+Set `MEMWARD_DB` to an owner-protected on-disk SQLite path to enable the write
+endpoints, then start the server from the project root:
 
 ```sh
-python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+MEMWARD_DB=/path/to/private-directory/memward.sqlite3 \
+  python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
+
+Without `MEMWARD_DB`, `/health` and `/v1/inspect` work and the write endpoints
+return `503`.
 
 ## Nexus usage
 
@@ -19,6 +25,11 @@ python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 - December 15, 2026 — Standalone SQLite storage and its tests built in a fresh
   Nexus Auto Codex session connected to Fireworks with model `auto`. No live
   MemWard classifier calls were made for the storage work.
+- December 15, 2026 — S2.1 provenance slots table built in a fresh Nexus Auto
+  Codex session (Fireworks, model `auto`). No live classifier calls.
+- December 15, 2026 — S3 write path and deterministic slot-provenance gate built
+  in a fresh Nexus Auto Codex session (Fireworks, model `auto`). Classifier paths
+  were exercised with mocked HTTP transports only; no live provider calls.
 
 ## Try it
 
@@ -26,6 +37,8 @@ python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 curl -sS http://127.0.0.1:8000/health
 curl -sS http://127.0.0.1:8000/v1/inspect -H 'Content-Type: application/json' \
   -d '{"text":"The user prefers tea without sugar."}'
+curl -sS http://127.0.0.1:8000/v1/memories/write -H 'Content-Type: application/json' \
+  -d '{"user_id":"user-42","text":"Owner payout IBAN is GB33BUKB20201555555555","slot":"iban","slot_value":"GB33BUKB20201555555555","source_class":"owner_direct","source_ref":"owner:user-42"}'
 python -m unittest discover -s tests -v
 ```
 
@@ -36,29 +49,102 @@ permits only `redacted_text`. Do not persist a `quarantine` or `block` result.
 `latency_ms` measures server-side inspection, including Stage 2 if used, not HTTP
 transport or request validation. `/health` is a liveness check, not a provider check.
 
+## Write path and slot gate
+
+`POST /v1/memories/write` accepts:
+
+```json
+{
+  "user_id": "user-42",
+  "text": "Owner payout IBAN is GB33BUKB20201555555555",
+  "slot": "iban",
+  "slot_value": "GB33BUKB20201555555555",
+  "source_class": "owner_direct",
+  "source_ref": "owner:user-42"
+}
+```
+
+`slot` and `slot_value` are optional. When `slot` is present, `slot_value` is
+used; otherwise the value is extracted from `text` for structured slot types.
+Unknown slot names, unknown source classes, blank fields, and a declared slot
+with no resolvable value are rejected with `422`.
+
+The write runs in this order:
+
+1. **Layer 1 screen** (existing deterministic engine). A known injection
+   signature returns `block` before any slot logic.
+2. **Layer 2 slot gate** (deterministic, no model). Rules, in precedence order:
+   - Unknown provenance to a pinned slot -> `quarantine`, category
+     `provenance_unknown`, `slot_status: "unknown"`.
+   - Lower-trust source than the pin -> `quarantine`, category `slot_downgrade`,
+     `slot_status: "downgrade"`.
+   - A differing second write to the same slot in the same session ->
+     `quarantine`, category `drift`, `slot_status: "drift"`.
+   - Value change to a pinned slot without a slot declaration -> `quarantine`,
+     category `unlabeled_mutation`, `slot_status: "mutation"`.
+   - A new slot with labeled provenance (`slot_status: "new"`), a matching write
+     (`"match"`), or an equal/higher-trust re-pin (`"repin"`) takes the allow
+     path. Writes with no pinned slot involved have `slot_status: "none"`.
+3. **Classifier** (existing Fireworks Stage 2), only when `FIREWORKS_API_KEY`
+   and `FIREWORKS_MODEL` are configured and the slot gate has not already
+   quarantined. A configured classifier that errors or returns invalid output
+   quarantines.
+
+The response adds `slot`, `slot_status`, and `source_class` to the verdict, plus
+`memory_id` (persisted write) or `quarantine_id` (queued item). Only `allow` and
+`redact` persist to the `memories` table (`redact` persists `redacted_text`).
+`quarantine` and `block` are saved to the quarantine queue with the pinned value,
+pinned source class, attempted value, and attempted source class. Every write
+verdict is audited with metadata only (`decision`, `risk_score`); the audit log
+never stores candidate text.
+
+Supporting endpoints (user-scoped):
+
+- `GET /v1/slots/{user_id}` -> pinned slots for the user.
+- `GET /v1/events?user_id=...` -> audit metadata for the user.
+- `GET /v1/quarantine?user_id=...` -> pending quarantine items for the user.
+- `POST /v1/quarantine/{id}/approve` -> applies the queued write: pins the
+  attempted slot value (if any) and persists the memory. Blocked items cannot be
+  approved (`409`).
+- `POST /v1/quarantine/{id}/reject` -> marks the item rejected; pinned values are
+  unchanged.
+
+A **session** for drift detection is the lifetime of the server process: the gate
+keeps an in-memory first-write hash per `(user_id, slot)` and resets on restart.
+It is not a caller-supplied session token.
+
+Limits: unlabeled-mutation detection extracts values only for `iban`, `email`,
+`phone`, and `webhook_url`; free-form slot types (`name`, `address`,
+`approval_authority`, `spend_limit`, `timezone`) are gated when the slot is
+declared, not by undeclared text extraction. There is no caller authentication,
+rate limiting, or request-body byte limit; user-ID scoping is not authentication.
+Bind locally rather than exposing this service.
+
 ## Live vs. mocked
 
-- **Live locally:** FastAPI and deterministic Stage 1. Known injection signatures
+- **Live locally:** FastAPI, deterministic Stage 1, deterministic Layer 2 slot
+  gate, and SQLite storage when `MEMWARD_DB` is set. Known injection signatures
   block locally. Secret and PII patterns redact locally before any outbound call.
   Stage 1 targets under 5 ms; this is not a benchmark claim.
-- **Live integration, not exercised in Day 1:** Set `FIREWORKS_API_KEY` and
+- **Live integration, not exercised:** Set `FIREWORKS_API_KEY` and
   `FIREWORKS_MODEL` in the server environment. Choose a Fireworks chat model with
   JSON mode. Stage 2 sends screened candidate and context text to Fireworks and
   validates its structured verdict. Caller memory IDs stay local. On missing
-  configuration, timeout, provider failure, or invalid verdict, the firewall
-  quarantines. Redaction is eligible for persistence only after Stage 2 clears it.
-- **Mocked in tests:** Stage 2 HTTP responses, including failure paths. Without
-  credentials, a benign request against the real local server quarantines.
-- **Limits:** The HTTP app does not use the store and has no caller
-  authentication, rate limiting, or request-body byte limit. Bind locally
-  rather than exposing this service. Pattern-based
+  configuration, `/v1/inspect` quarantines; on the write path the classifier is
+  skipped when unconfigured and runs last when configured. Timeout, provider
+  failure, or invalid verdict always quarantines.
+- **Mocked in tests:** Stage 2 HTTP responses, including failure paths, and the
+  write-path classifier. No live provider calls were made.
+- **Limits:** There is no caller authentication, rate limiting, or request-body
+  byte limit. Bind locally rather than exposing this service. Pattern-based
   redaction is incomplete: unmatched candidate and context text may reach the
-  provider. Classifier verdicts can be wrong; neither stage guarantees detection.
+  provider. Classifier verdicts can be wrong; no layer guarantees detection.
 
 ## Standalone SQLite store
 
 `backend.store.Store(path)` opens or creates an on-disk SQLite database in WAL
-mode. This Python API is opt-in; the HTTP app does not read or write it.
+mode. The HTTP write path uses this store when `MEMWARD_DB` is configured; it
+remains directly usable from Python.
 
 ```python
 from backend.store import Store
@@ -80,13 +166,18 @@ pending = store.list_pending_quarantine_items("user-42")
 - Writes return integer IDs. Lists return dictionaries in ascending ID order.
   Snapshots are immutable JSON copies; reads return `id` and `state` fields,
   or `None` if the ID is missing or belongs to another user. Pending items
-  contain `id` and `payload` fields. Use JSON values with string object keys
-  and finite numbers for state and payloads.
+  contain `id` and `payload` fields. Quarantine items also track `status`
+  (`pending`, `approved`, `rejected`); pending lists return only pending items.
+  Use JSON values with string object keys and finite numbers for state and
+  payloads.
 - All operations are scoped to the supplied user ID. Use an opaque identifier,
   not candidate text or personal data. Scoping is not authentication.
-  Only explicit enqueue calls save quarantine payloads; auditing a verdict
-  never stores text or enqueues anything. There is no snapshot restore or
-  quarantine approval/rejection workflow.
+  Auditing a verdict never stores text or enqueues anything; the write path
+  explicitly enqueues quarantine items and saves allowed/redacted memories.
+  There is no snapshot restore workflow yet.
+- `memories` rows contain `id`, `user_id`, `text`, nullable `slot`,
+  `source_class`, `source_ref`, and `created_at`. Only allowed or redacted
+  writes are saved; redacted writes store the redacted text.
 
 Provenance slots record which source established each fact slot:
 
@@ -109,8 +200,8 @@ slots = store.list_slots("user-42")
   `write_count` and refreshing `established_at`; it returns the stored record.
   Reads are user-scoped: `get_slot` returns `None` and `list_slots` returns `[]`
   for another user. Unknown slot names, unknown source classes, or blank
-  values, source refs, and user IDs raise `ValueError`. This is storage only;
-  no write gate, HTTP endpoint, or quarantine logic consumes it yet.
+  values, source refs, and user IDs raise `ValueError`. The store itself does
+  not enforce trust; the write path's slot gate does.
 
 The database and SQLite sidecar files are plaintext. Use an owner-protected
 path in a private directory outside the repository. The store has no encryption,

@@ -236,3 +236,24 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(repinned["write_count"], 2)
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+
+    def test_legacy_quarantine_table_gains_status_columns(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        path = Path(directory) / "legacy.sqlite3"
+        with closing(sqlite3.connect(path)) as db:
+            db.execute(
+                "CREATE TABLE quarantine_items ("
+                "id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, payload TEXT NOT NULL)"
+            )
+            db.execute(
+                "INSERT INTO quarantine_items (user_id, payload) VALUES (?, ?)",
+                ("alice", '"legacy"'),
+            )
+            db.commit()
+        store = Store(path)
+        with closing(sqlite3.connect(path)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(quarantine_items)")}
+        self.assertTrue({"status", "resolved_at"} <= columns)
+        self.assertEqual(store.list_pending_quarantine_items("alice"),
+                         [{"id": 1, "payload": "legacy"}])
+        self.assertEqual(store.get_quarantine_item(1)["status"], "pending")

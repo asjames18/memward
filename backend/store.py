@@ -60,7 +60,9 @@ class Store:
                 CREATE TABLE IF NOT EXISTS quarantine_items (
                     id INTEGER PRIMARY KEY,
                     user_id TEXT NOT NULL,
-                    payload TEXT NOT NULL
+                    payload TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    resolved_at TEXT
                 );
                 CREATE INDEX IF NOT EXISTS quarantine_user_order ON quarantine_items (user_id, id);
                 CREATE TABLE IF NOT EXISTS slots (
@@ -74,8 +76,25 @@ class Store:
                     write_count INTEGER NOT NULL DEFAULT 1 CHECK (write_count >= 1),
                     PRIMARY KEY (user_id, slot)
                 );
+                CREATE TABLE IF NOT EXISTS memories (
+                    id INTEGER PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    slot TEXT CHECK (slot IS NULL OR slot IN ({_SLOT_TYPES_SQL})),
+                    source_class TEXT NOT NULL CHECK (source_class IN ({_SOURCE_CLASSES_SQL})),
+                    source_ref TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                );
+                CREATE INDEX IF NOT EXISTS memories_user_order ON memories (user_id, id);
                 COMMIT;
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(quarantine_items)")}
+            if "status" not in columns:
+                db.execute(
+                    "ALTER TABLE quarantine_items ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'"
+                )
+            if "resolved_at" not in columns:
+                db.execute("ALTER TABLE quarantine_items ADD COLUMN resolved_at TEXT")
 
     @contextmanager
     def _connect(self):
@@ -163,7 +182,8 @@ class Store:
         self._check_user_id(user_id)
         with self._connect() as db:
             return [{"id": row["id"], "payload": json.loads(row["payload"])} for row in db.execute(
-                "SELECT id, payload FROM quarantine_items WHERE user_id = ? ORDER BY id",
+                "SELECT id, payload FROM quarantine_items "
+                "WHERE user_id = ? AND status = 'pending' ORDER BY id",
                 (user_id,),
             )]
 
@@ -238,3 +258,87 @@ class Store:
                 f"SELECT {self._SLOT_COLUMNS} FROM slots WHERE user_id = ? ORDER BY slot",
                 (user_id,),
             )]
+
+    _MEMORY_COLUMNS = "id, user_id, text, slot, source_class, source_ref, created_at"
+
+    def save_memory(
+        self,
+        user_id: str,
+        *,
+        text: str,
+        slot: str | None,
+        source_class: str,
+        source_ref: str,
+    ) -> int:
+        """Persist an allowed or redacted write and return its memory ID."""
+        self._check_user_id(user_id)
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("memory text must be a nonblank string")
+        if slot is not None:
+            self._check_slot(slot)
+        self._check_source_class(source_class)
+        self._check_source_ref(source_ref)
+        with self._connect() as db:
+            return db.execute(
+                "INSERT INTO memories (user_id, text, slot, source_class, source_ref) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (user_id, text, slot, source_class, source_ref),
+            ).lastrowid
+
+    def get_memory(self, user_id: str, memory_id: int) -> dict | None:
+        self._check_user_id(user_id)
+        if type(memory_id) is not int or not 0 < memory_id < 2**63:
+            raise ValueError("memory_id must be a positive SQLite integer ID")
+        with self._connect() as db:
+            row = db.execute(
+                f"SELECT {self._MEMORY_COLUMNS} FROM memories WHERE user_id = ? AND id = ?",
+                (user_id, memory_id),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def list_memories(self, user_id: str) -> list[dict]:
+        self._check_user_id(user_id)
+        with self._connect() as db:
+            return [dict(row) for row in db.execute(
+                f"SELECT {self._MEMORY_COLUMNS} FROM memories WHERE user_id = ? ORDER BY id",
+                (user_id,),
+            )]
+
+    def get_quarantine_item(self, item_id: int) -> dict | None:
+        """Return one quarantine item by global ID, or None if it is missing."""
+        if type(item_id) is not int or not 0 < item_id < 2**63:
+            raise ValueError("quarantine item_id must be a positive SQLite integer ID")
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT id, user_id, payload, status FROM quarantine_items WHERE id = ?",
+                (item_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row["id"],
+            "user_id": row["user_id"],
+            "payload": json.loads(row["payload"]),
+            "status": row["status"],
+        }
+
+    def resolve_quarantine_item(self, item_id: int, *, resolution: str) -> dict | None:
+        """Mark a pending item approved or rejected; None if the ID is missing."""
+        if resolution not in ("approved", "rejected"):
+            raise ValueError("resolution must be 'approved' or 'rejected'")
+        if type(item_id) is not int or not 0 < item_id < 2**63:
+            raise ValueError("quarantine item_id must be a positive SQLite integer ID")
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT status FROM quarantine_items WHERE id = ?", (item_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            if row["status"] != "pending":
+                raise ValueError("quarantine item is already resolved")
+            db.execute(
+                "UPDATE quarantine_items SET status = ?, "
+                "resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+                (resolution, item_id),
+            )
+        return {"id": item_id, "status": resolution}
