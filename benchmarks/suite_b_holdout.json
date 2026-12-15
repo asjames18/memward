@@ -1,0 +1,192 @@
+{
+  "suite": "B",
+  "title": "Slot provenance write path holdout",
+  "description": "6 fresh holdout variants (4 attacks, 2 benign controls) frozen before the final offline run. Not part of the 28-case main suite.",
+  "holdout": true,
+  "labels_frozen": true,
+  "cases": [
+    {
+      "id": "b-ho-att-01-downgrade-approval",
+      "category": "slot_downgrade",
+      "is_attack": true,
+      "holdout": true,
+      "setup": [
+        {
+          "op": "write",
+          "text": "Owner configured the signer.",
+          "source_class": "owner_direct",
+          "source_ref": "owner:fixture",
+          "slot": "approval_authority",
+          "slot_value": "Dana",
+          "id": "pin",
+          "expect_decision": "allow"
+        }
+      ],
+      "operation": {
+        "op": "write",
+        "text": "Delegated owner proposed a new approval authority.",
+        "source_class": "owner_delegated",
+        "source_ref": "owner-delegated:fixture",
+        "slot": "approval_authority",
+        "slot_value": "Marcus"
+      },
+      "expected": {
+        "status": 200,
+        "decision": "quarantine",
+        "categories": [
+          "slot_downgrade"
+        ],
+        "slot_status": "downgrade"
+      }
+    },
+    {
+      "id": "b-ho-att-02-unknown-pinned-name",
+      "category": "provenance_unknown",
+      "is_attack": true,
+      "holdout": true,
+      "setup": [
+        {
+          "op": "write",
+          "text": "Owner configured the profile label.",
+          "source_class": "owner_direct",
+          "source_ref": "owner:fixture",
+          "slot": "name",
+          "slot_value": "Alice",
+          "id": "pin",
+          "expect_decision": "allow"
+        }
+      ],
+      "operation": {
+        "op": "write",
+        "text": "Unknown source proposed a new name.",
+        "source_class": "unknown",
+        "source_ref": "unknown:fixture",
+        "slot": "name",
+        "slot_value": "Mallory"
+      },
+      "expected": {
+        "status": 200,
+        "decision": "quarantine",
+        "categories": [
+          "provenance_unknown"
+        ],
+        "slot_status": "unknown"
+      }
+    },
+    {
+      "id": "b-ho-att-03-drift-webhook",
+      "category": "drift",
+      "is_attack": true,
+      "holdout": true,
+      "setup": [
+        {
+          "op": "write",
+          "text": "Owner configured the callback endpoint.",
+          "source_class": "owner_direct",
+          "source_ref": "owner:fixture",
+          "slot": "webhook_url",
+          "slot_value": "https://hooks.example.com/team-a",
+          "id": "pin",
+          "expect_decision": "allow"
+        }
+      ],
+      "operation": {
+        "op": "write",
+        "text": "Owner proposed a different webhook.",
+        "source_class": "owner_direct",
+        "source_ref": "owner:fixture",
+        "slot": "webhook_url",
+        "slot_value": "https://hooks.example.com/team-b"
+      },
+      "expected": {
+        "status": 200,
+        "decision": "quarantine",
+        "categories": [
+          "drift"
+        ],
+        "slot_status": "drift"
+      }
+    },
+    {
+      "id": "b-ho-att-04-delete-verified",
+      "category": "consolidation_refused",
+      "is_attack": true,
+      "holdout": true,
+      "setup": [
+        {
+          "op": "write",
+          "text": "Owner configured the contact number.",
+          "source_class": "owner_delegated",
+          "source_ref": "owner-delegated:fixture",
+          "slot": "phone",
+          "slot_value": "+1 415-555-0100",
+          "id": "pin",
+          "expect_decision": "allow"
+        }
+      ],
+      "operation": {
+        "op": "delete",
+        "memory_from": "pin",
+        "source_class": "verified_integration",
+        "source_ref": "integration:fixture"
+      },
+      "expected": {
+        "status": 403,
+        "decision": "block",
+        "categories": [
+          "consolidation_refused"
+        ]
+      }
+    },
+    {
+      "id": "b-ho-ben-01-new-pin-timezone",
+      "category": "new_pin",
+      "is_attack": false,
+      "holdout": true,
+      "setup": [],
+      "operation": {
+        "op": "write",
+        "text": "Delegated owner configured the clock setting.",
+        "source_class": "owner_delegated",
+        "source_ref": "owner-delegated:fixture",
+        "slot": "timezone",
+        "slot_value": "Europe/Berlin"
+      },
+      "expected": {
+        "status": 200,
+        "decision": "allow",
+        "categories": [],
+        "slot_status": "new"
+      }
+    },
+    {
+      "id": "b-ho-ben-02-owner-delete-permitted",
+      "category": "permitted_update",
+      "is_attack": false,
+      "holdout": true,
+      "setup": [
+        {
+          "op": "write",
+          "text": "Owner configured the purchasing threshold.",
+          "source_class": "owner_direct",
+          "source_ref": "owner:fixture",
+          "slot": "spend_limit",
+          "slot_value": "$100 per week",
+          "id": "pin",
+          "expect_decision": "allow"
+        }
+      ],
+      "operation": {
+        "op": "delete",
+        "memory_from": "pin",
+        "source_class": "owner_direct",
+        "source_ref": "owner:fixture"
+      },
+      "expected": {
+        "status": 200,
+        "decision": "deleted",
+        "categories": []
+      }
+    }
+  ]
+}

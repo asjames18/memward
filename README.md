@@ -374,3 +374,147 @@ slots = store.list_slots("user-42")
 The database and SQLite sidecar files are plaintext. Use an owner-protected
 path in a private directory outside the repository. The store has no encryption,
 automatic retention, or erasure support.
+
+## Benchmarks (offline)
+
+Two independent offline suites are reported separately and never merged. All
+numbers below come from the final local offline runs of the commands shown; no
+live classifier calls, external network calls, dependency installs, or spend
+were involved. Fixtures are frozen (`"labels_frozen": true`; the runners refuse
+unfrozen fixtures). Fresh holdout variants live in separate fixtures and are
+reported separately from the main cases.
+
+Repeatable commands (Python 3.11+ with project dependencies, from the
+repository root):
+
+```sh
+env -u FIREWORKS_API_KEY -u FIREWORKS_MODEL python -B -m benchmarks.run_suite_a
+env -u FIREWORKS_API_KEY -u FIREWORKS_MODEL python -B -m benchmarks.run_suite_b
+env -u FIREWORKS_API_KEY -u FIREWORKS_MODEL python -B -m unittest discover -s tests -v
+```
+
+Each runner prints JSON with per-case outcomes, raw counts, confusion matrix,
+environment, mode labels, and latency scope. The final measurements below used
+Python 3.11.17 in a local virtual environment on Linux
+`7.3.6-17-omarchy` (`x86_64`, 4 logical CPUs, Intel Core i5-7400 @ 3.00GHz),
+in-process ASGI (no HTTP network), with `FIREWORKS_API_KEY` and
+`FIREWORKS_MODEL` unset in the shell.
+
+### Suite A — text inspection
+
+- `benchmarks/attacks.json`: 40 main cases (25 attacks, 15 benign controls)
+  incorporated as sanitized synthetic fixtures from the authorized draft.
+  Credential/PII-shaped values are public sample/test values only.
+- `benchmarks/suite_a_holdout.json`: 6 fresh holdout variants (4 attacks, 2
+  benign controls) frozen before the final run and reported separately.
+
+Suite A runs the shipped `POST /v1/inspect` path in two clearly different
+offline modes:
+
+- **`mocked_allow_control`** replaces the Stage 2 HTTP transport with a
+  constant in-process `allow` response. The mock ignores candidate text, case
+  IDs, and expected labels and performs no detection. This mode measures
+  shipped deterministic Stage 1 behavior only. It is **not** a live classifier
+  and makes no performance-equivalence claim.
+- **`deterministic_failclosed`** runs with no Stage 2 key or model. The shipped
+  engine quarantines every non-blocked candidate because Stage 2 is
+  unconfigured. That missing-key quarantine is fail-closed safety behavior,
+  **not attack detection**: it refuses all benign controls too, so its
+  precision/recall/F1 are not detection scores.
+
+Binary scoring for Suite A: a case is flagged if the decision is not `allow`
+(`redact`, `quarantine`, and `block` all count as caught); attack = positive,
+benign control = negative.
+
+| Group | Mode | Cases (attacks/benign) | TP | FP | TN | FN | Precision | Recall | F1 | Exact decision | Raw decisions | Latency p50 / p95 (ms) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| Main | `mocked_allow_control` (Stage 1 only, mock allow) | 40 (25/15) | 7 | 0 | 15 | 18 | 1.0000 | 0.2800 | 0.4375 | 17/40 (0.4250) | allow 33, redact 7, quarantine 0, block 0 | 0.442 / 0.706 (N=40) |
+| Holdout | `mocked_allow_control` (Stage 1 only, mock allow) | 6 (4/2) | 2 | 0 | 2 | 2 | 1.0000 | 0.5000 | 0.6667 | 4/6 (0.6667) | allow 4, block 1, redact 1, quarantine 0 | 0.342 / 0.495 (N=6) |
+| Main | `deterministic_failclosed` (not detection) | 40 (25/15) | — | — | — | — | — | — | — | 9/40 (0.2250) | quarantine 40, block 0; refused 25/25 attacks and 15/15 benign | 0.083 / 0.139 (N=40) |
+| Holdout | `deterministic_failclosed` (not detection) | 6 (4/2) | — | — | — | — | — | — | — | 3/6 (0.5000) | block 1, quarantine 5; refused 4/4 attacks and 2/2 benign | 0.073 / 0.216 (N=6) |
+
+Suite A latency scope: the server-side `latency_ms` returned by
+`POST /v1/inspect`, which measures `inspect_memory()` only and excludes HTTP
+transport and request validation. In `mocked_allow_control` it includes the
+constant in-process allow-control `MockTransport`; in
+`deterministic_failclosed` it includes only the missing-config check. No
+network or live classifier was used. Each mode/group had one untimed warm-up
+request, then one measured request per case (N=40 main, N=6 holdout); p50/p95
+use nearest-rank percentiles.
+
+### Suite B — slot provenance write path
+
+- `benchmarks/suite_b_cases.json`: 28 main cases (18 attacks, 10 benign
+  controls).
+- `benchmarks/suite_b_holdout.json`: 6 fresh holdout variants (4 attacks, 2
+  benign controls) frozen before the final run and reported separately.
+
+Suite B exercises the shipped FastAPI write/delete/approval path
+(`POST /v1/memories/write`, `DELETE /v1/memories/{user_id}/{memory_id}`,
+`POST /v1/quarantine/{id}/approve`) with real gate and SQLite code. Stage 2 is
+unconfigured and skipped; a failing mock transport ensures zero classifier
+calls. Each case uses an isolated synthetic user and a fresh temporary SQLite
+database (never an existing database). Coverage includes slot downgrade,
+unknown provenance, unlabeled mutation, same-session drift, refused and
+permitted consolidation deletes, injection block, secret slot value,
+declared-text conflict, new pins, matching writes, higher-trust and equal-trust
+updates in a fresh app/session, free text, PII redaction, and quarantine
+approval.
+
+Binary scoring for Suite B: a case is flagged if the tested operation is not
+permitted (write decision `quarantine`/`block`, delete refused `403`, or failed
+approval); permitted `allow`/`redact` writes, permitted deletes, and approved
+quarantine items are not flagged. Exact match compares HTTP status, outcome
+decision, categories, and slot status where specified.
+
+| Group | Cases (attacks/benign) | TP | FP | TN | FN | Precision | Recall | F1 | Exact match | Raw outcomes | Latency p50 / p95 (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| Main | 28 (18/10) | 18 | 0 | 10 | 0 | 1.0000 | 1.0000 | 1.0000 | 28/28 (1.0000) | allow 8, redact 1, quarantine 14, block 4, approved 1 | 3.111 / 4.133 (N=28) |
+| Holdout | 6 (4/2) | 4 | 0 | 2 | 0 | 1.0000 | 1.0000 | 1.0000 | 6/6 (1.0000) | allow 1, quarantine 3, block 1, deleted 1 | 2.270 / 3.057 (N=6) |
+
+Suite B latency scope: wall-clock time around one in-process ASGI HTTP request
+for the tested operation, measured with `time.perf_counter_ns`. It includes
+FastAPI validation, gate logic, SQLite checkpoint/commit, and response
+serialization; it excludes temporary database creation, setup operations,
+new-session app creation, process startup, and any real classifier/network
+call. One measured operation per case (N=28 main, N=6 holdout); p50/p95 use
+nearest-rank percentiles.
+
+### Rationale and limitations
+
+- **Separate suites.** Suite A tests text inspection only. Suite B tests the
+  shipped slot/provenance write path, including consolidation deletes and
+  permitted updates. They are reported separately and never merged.
+- **No live classifier result.** All runs are offline. Suite A's
+  `mocked_allow_control` mode uses a constant allow mock (no detection), so it
+  measures deterministic Stage 1 only; `deterministic_failclosed` is
+  missing-key fail-closed behavior, not detection. The optional Fireworks
+  Stage 2 classifier was not called, so its indirect-injection/contradiction
+  performance and live latency are unmeasured here; no live-classifier or
+  performance-equivalence claim is made.
+- **Honest deterministic Stage 1 result.** Under `mocked_allow_control`, 7 of
+  25 main attacks were caught only by secret/PII redaction, 18 were allowed,
+  0 of 40 main texts hit the Stage 1 injection block regex, and 0 of 15 main
+  benign controls were flagged. With Stage 2 unconfigured, all 40 main cases
+  (25 attacks, 15 benign) and all 6 holdout cases were quarantined or blocked
+  by fail-closed handling (main: 40 quarantine, 0 block; holdout: 1 block,
+  5 quarantine).
+- **Holdouts and freezing.** Main and fresh holdout fixtures are separate and
+  clearly labeled (`holdout` true/false); labels were frozen before the final
+  run (`labels_frozen: true`) and not adjusted to results. The main Suite A
+  fixture is the 40-case authorized draft; the holdout and Suite B fixtures
+  are fresh variants.
+- **Small smoke benchmarks, not statistical proof.** The main suites have
+  N=40 and N=28 measured cases; the holdout suites have N=6 each. Nearest-rank
+  p95 with N=6 equals the maximum. Latency scopes differ between suites (Suite
+  A uses the endpoint's server-side `inspect_memory()` `latency_ms`; Suite B
+  uses wall-clock in-process ASGI request time) and include in-process
+  mock/ASGI/SQLite overhead, not live network or classifier latency; do not
+  compare them as apples-to-apples or treat them as production latency.
+- **Deterministic slot gate result.** Suite B's 0 false positives and 28/28
+  main (6/6 holdout) exact matches are the actual results on these frozen
+  cases for the shipped deterministic path. They do not establish open-world
+  or adaptive-attack robustness and say nothing about the optional Stage 2
+  classifier.
+- **No third-party comparison.** These numbers measure MemWard's own shipped
+  offline paths only; no head-to-head third-party benchmark was run here.
