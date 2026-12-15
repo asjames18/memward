@@ -12,7 +12,7 @@ endpoints, then start the server from the project root:
 
 ```sh
 MEMWARD_DB=/path/to/private-directory/memward.sqlite3 \
-  python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+  python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
 Without `MEMWARD_DB`, `/health` and `/v1/inspect` work and the write endpoints
@@ -28,6 +28,8 @@ return `503`.
   corrections built in Nexus Auto Codex sessions (Fireworks, model `auto`).
   Classifier paths were exercised with mocked HTTP transports only; no live
   provider calls.
+- December 15, 2026 — S4 consolidation guard and rollback built in a fresh
+  Fireworks Nexus Auto session and tested offline.
 
 ## Try it
 
@@ -109,10 +111,11 @@ in any quarantine payload field (including pinned values, source references,
 text, nested values, and keys) are rejected, while already-masked comparison
 values remain storable. Direct slot, memory, and snapshot writes also reject
 secret-shaped content, and quarantine reads mask any legacy raw values. Every
-write verdict is audited with metadata only (`decision`, `risk_score`); the
-audit log never stores candidate text. Memory, pin, and audit writes (or queue
-and audit writes, or approval memory/pin/resolution) commit atomically; any
-storage failure rolls back and fails closed.
+write verdict is audited with `decision` and `risk_score`. For consolidation,
+associated audit details record safe comparisons rather than candidate write
+text or source references. Memory, pin, and audit writes (or queue and audit
+writes, or approval memory/pin/resolution) commit atomically; any storage
+failure rolls back and fails closed.
 
 Secret-shaped user IDs are mapped to distinct SHA-256 owner keys in Store records
 and responses, including quarantine and audit. Lookups still take the original
@@ -124,7 +127,8 @@ database copies (including sidecar files and backups) separately.
 Supporting endpoints (user-scoped):
 
 - `GET /v1/slots/{user_id}` -> pinned slots for the user.
-- `GET /v1/events?user_id=...` -> audit metadata for the user.
+- `GET /v1/events?user_id=...` -> audit metadata and any associated `mutation`
+  details for the user.
 - `GET /v1/quarantine?user_id=...` -> pending quarantine items for the user.
 - `POST /v1/quarantine/{id}/approve?user_id=...` -> applies the queued write:
   pins the attempted slot value (if any), persists the memory, and marks the item
@@ -139,6 +143,7 @@ A **session** for drift detection is the lifetime of the server process: the gat
 keeps the last accepted value hash per `(user_id, slot)` and resets on restart.
 It is not a caller-supplied session token. Successful approvals update the
 baseline after persistence so repeated approved values are not stale drift.
+Rollback rebases it to the restored pins for that user only.
 
 Limits: unlabeled-mutation detection is deterministic for all nine slot types.
 `iban`, `email`, `phone`, and `webhook_url` use value-shaped extractors;
@@ -147,6 +152,33 @@ keyword-anchored extractors, so arbitrary prose without a matching value or slot
 keyword is not treated as a mutation. There is no caller authentication, rate
 limiting, or request-body byte limit; user-ID scoping is not authentication.
 Bind locally rather than exposing this service.
+
+## Consolidation guard and rollback
+
+- `DELETE /v1/memories/{user_id}/{memory_id}` takes JSON `source_class` and
+  `source_ref`. Unknown trust or trust below either the memory's source or
+  the current pin for its declared slot returns `403` (`consolidation_refused`).
+  A permitted delete removes only the memory row; it leaves the pin intact.
+  Events show the safe old value, `new_value: null`, both source classes, and
+  the current pin comparison when present. Overwrites use the existing write
+  route and its slot guard, not DELETE. Explicit quarantine approval remains
+  the existing review override.
+- `GET /v1/snapshots/{user_id}` lists existing checkpoint IDs; it does not
+  create a snapshot or return the payload. Writes, approvals that apply a
+  memory, deletes, and rollbacks checkpoint the user's memories and pin
+  provenance just before changing them, in the same transaction. Refusals and
+  failed mutations do not create checkpoints.
+- `POST /v1/rollback/{snapshot_id}?user_id=...` restores the user's memory IDs,
+  content, and slot records atomically. It returns an `undo_snapshot_id` for
+  the state just replaced. Existing audit events, checkpoints and quarantine
+  decisions remain intact. A missing or another user's ID returns `404`;
+  unreadable or unsafe checkpoint state fails closed. Legacy arbitrary Store
+  snapshots are not rollback checkpoints.
+
+The local API trusts caller-supplied scope and source labels; those are not
+identity verification. Restrict access to trusted callers and use opaque IDs
+that are safe in URLs and access logs. Checkpoints are full plaintext copies
+of already stored user state, with no automatic expiry.
 
 ## Live vs. mocked
 
@@ -190,7 +222,8 @@ pending = store.list_pending_quarantine_items("user-42")
 
 - Audit events contain only verdict metadata: `id`, UTC `created_at`,
   `decision` (`allow`, `redact`, `quarantine`, or `block`), and `risk_score`
-  (0–1). There is no candidate text, free-form reason, or payload field.
+  (0–1). The HTTP events feed can also show the associated consolidation and
+  rollback details; the base audit rows stay metadata-only.
 - Writes return integer IDs. Lists return dictionaries in ascending ID order.
   Snapshots are immutable JSON copies; reads return `id` and `state` fields,
   or `None` if the ID is missing or belongs to another user. Pending items
@@ -204,9 +237,9 @@ pending = store.list_pending_quarantine_items("user-42")
   legacy raw quarantine or snapshot values.
 - All operations are scoped to the supplied user ID. Use an opaque identifier,
   not candidate text or personal data. Scoping is not authentication.
-  Auditing a verdict never stores text or enqueues anything; the write path
-  explicitly enqueues quarantine items and saves allowed/redacted memories.
-  There is no snapshot restore workflow yet.
+  Appending a standalone verdict never stores text or enqueues anything; the
+  write path explicitly enqueues quarantine items and saves allowed/redacted
+  memories. Managed checkpoints are distinct from arbitrary JSON snapshots.
 - `memories` rows contain `id`, `user_id`, `text`, nullable `slot`,
   `source_class`, `source_ref`, and `created_at`. Only allowed or redacted
   writes are saved; redacted writes store the redacted text.
@@ -232,8 +265,9 @@ slots = store.list_slots("user-42")
   `write_count` and refreshing `established_at`; it returns the stored record.
   Reads are user-scoped: `get_slot` returns `None` and `list_slots` returns `[]`
   for another user. Unknown slot names, unknown source classes, or blank
-  values, source refs, and user IDs raise `ValueError`. The store itself does
-  not enforce trust; the write path's slot gate does.
+  values, source refs, and user IDs raise `ValueError`. `pin_slot` and
+  `save_memory` are trusted storage primitives; callers should use the gated
+  write path for agent-supplied changes.
 
 The database and SQLite sidecar files are plaintext. Use an owner-protected
 path in a private directory outside the repository. The store has no encryption,

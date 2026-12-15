@@ -326,6 +326,14 @@ class SlotGate:
         """Update the drift baseline after a write or approval commits."""
         self.session[(user_scope_key(user_id), slot)] = _hash(value)
 
+    def record_rollback(self, user_id: str, slots: list[dict]):
+        """Rebase drift tracking for this owner after the rollback commits."""
+        owner_key = user_scope_key(user_id)
+        for slot in SLOT_TYPES:
+            self.session.pop((owner_key, slot), None)
+        for pin in slots:
+            self.session[(owner_key, pin["slot"])] = pin["value_hash"]
+
     @staticmethod
     def _validate(user_id, text, slot, source_class, source_ref):
         user_scope_key(user_id)

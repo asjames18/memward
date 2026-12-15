@@ -21,6 +21,7 @@ from backend.store import (
     QuarantineMaskedValue,
     QuarantineUnsafePayload,
     Store,
+    UnsafeCheckpoint,
     user_scope_key,
 )
 
@@ -29,26 +30,29 @@ class TimedVerdict(Verdict):
     latency_ms: float
 
 
-class WriteRequest(BaseModel):
-    user_id: str = Field(min_length=1, max_length=256)
-    text: Text
-    slot: str | None = None
-    slot_value: str | None = Field(default=None, max_length=8192)
+class ProvenanceRequest(BaseModel):
     source_class: str
     source_ref: str = Field(min_length=1, max_length=512)
-
-    @field_validator("slot")
-    @classmethod
-    def _validate_slot(cls, value: str | None):
-        if value is not None and value not in SLOT_TYPES:
-            raise ValueError("unsupported slot")
-        return value
 
     @field_validator("source_class")
     @classmethod
     def _validate_source_class(cls, value: str):
         if value not in SOURCE_CLASSES:
             raise ValueError("unsupported source_class")
+        return value
+
+
+class WriteRequest(ProvenanceRequest):
+    user_id: str = Field(min_length=1, max_length=256)
+    text: Text
+    slot: str | None = None
+    slot_value: str | None = Field(default=None, max_length=8192)
+
+    @field_validator("slot")
+    @classmethod
+    def _validate_slot(cls, value: str | None):
+        if value is not None and value not in SLOT_TYPES:
+            raise ValueError("unsupported slot")
         return value
 
 
@@ -149,6 +153,57 @@ def create_app(
             memory_id=outcome.memory_id, quarantine_id=outcome.quarantine_id,
         )
 
+    @app.delete("/v1/memories/{user_id}/{memory_id}")
+    async def delete_memory(user_id: str, memory_id: int, body: ProvenanceRequest,
+                            request: Request):
+        store = _require_store(request)
+        try:
+            result = store.delete_memory(
+                user_id, memory_id, source_class=body.source_class, source_ref=body.source_ref
+            )
+        except UnsafeCheckpoint:
+            raise HTTPException(status_code=409, detail="Memory state cannot be safely checkpointed.")
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid memory delete request.")
+        except Exception:
+            raise HTTPException(status_code=500, detail="Memory deletion failed.") from None
+        if result is None:
+            raise HTTPException(status_code=404, detail="Memory not found.")
+        if result == "refused":
+            return JSONResponse(status_code=403, content={
+                "decision": "block", "categories": ["consolidation_refused"],
+                "detail": "Insufficient source trust to delete memory.",
+            })
+        return {"memory_id": memory_id, "status": "deleted"}
+
+    @app.get("/v1/snapshots/{user_id}")
+    async def list_snapshots(user_id: str, request: Request):
+        store = _require_store(request)
+        try:
+            snapshots = store.list_checkpoints(user_id)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid user ID.")
+        except Exception:
+            raise HTTPException(status_code=500, detail="Snapshot listing failed.") from None
+        return {"user_id": user_scope_key(user_id), "snapshots": snapshots}
+
+    @app.post("/v1/rollback/{snapshot_id}")
+    async def rollback(snapshot_id: int, user_id: str, request: Request):
+        store = _require_store(request)
+        try:
+            result = store.rollback(user_id, snapshot_id)
+        except UnsafeCheckpoint:
+            raise HTTPException(status_code=409, detail="Memory state cannot be safely restored.")
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid rollback request.")
+        except Exception:
+            raise HTTPException(status_code=500, detail="Rollback failed.") from None
+        if result is None:
+            raise HTTPException(status_code=404, detail="Snapshot not found.")
+        request.app.state.gate.record_rollback(user_id, result["slots"])
+        return {"status": "restored", "snapshot_id": snapshot_id,
+                "undo_snapshot_id": result["undo_snapshot_id"]}
+
     @app.get("/v1/slots/{user_id}")
     async def get_slots(user_id: str, request: Request):
         store = _require_store(request)
@@ -162,7 +217,7 @@ def create_app(
     async def get_events(user_id: str, request: Request):
         store = _require_store(request)
         try:
-            events = store.list_audit_events(user_id)
+            events = store.list_audit_events(user_id, include_mutations=True)
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid user ID.")
         return {"user_id": user_scope_key(user_id), "events": events}
