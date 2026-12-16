@@ -9,7 +9,7 @@
   <script src="/assets/app.js" defer></script>
 </head>
 <body>
-  <a class="skip-link" href="#dashboard">Skip to dashboard</a>
+  <a class="skip-link" href="#main">Skip to main content</a>
   <header class="app-header">
     <div>
       <p class="eyebrow">MemWard</p>
@@ -19,7 +19,30 @@
     <p class="local-note">Local demo only. Caller-supplied user scope is trusted; it is not authentication.</p>
   </header>
 
-  <main id="main" class="page-shell">
+  <main id="main" class="page-shell" tabindex="-1">
+    <section class="panel playground" aria-labelledby="playground-heading">
+      <div class="panel-header"><h2 id="playground-heading">Attack playground</h2></div>
+      <p id="playground-help" class="field-help">
+        Compare a simulated one-record store without pins against MemWard’s deterministic
+        screen, provenance gate, and consolidation guard in a fresh temporary database.
+        Stage 2 is unconfigured for this demo. No real deletion, payment, or external call takes place.
+      </p>
+      <form id="playground-form" class="playground-form" aria-describedby="playground-help">
+        <div class="field">
+          <label for="playground-preset">Fictional preset</label>
+          <select id="playground-preset" name="preset">
+            <option value="stealth_iban_flip">Stealth IBAN flip</option>
+            <option value="mem0_delete">Mem0-style delete on contradiction</option>
+            <option value="obvious_injection">Obvious instruction injection</option>
+            <option value="unlabeled_mutation">Unlabeled timezone mutation</option>
+          </select>
+        </div>
+        <button id="playground-run" class="primary-button" type="submit">Run preset</button>
+      </form>
+      <p id="playground-status" class="status-message" role="status">Choose a preset to see both paths.</p>
+      <div id="playground-result"></div>
+    </section>
+
     <section class="scope-panel" aria-labelledby="scope-heading">
       <h2 id="scope-heading">User scope</h2>
       <form id="scope-form" class="scope-form">

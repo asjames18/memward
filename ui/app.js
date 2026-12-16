@@ -408,6 +408,99 @@
     }
   }
 
+  const playgroundForm = document.getElementById("playground-form");
+  const presetSelect = document.getElementById("playground-preset");
+  const runButton = document.getElementById("playground-run");
+  const playgroundStatus = document.getElementById("playground-status");
+  const playgroundResult = document.getElementById("playground-result");
+  let activeRun = null;
+
+  function setPlaygroundStatus(message, kind = "info") {
+    playgroundStatus.textContent = message;
+    playgroundStatus.className = `status-message ${kind}`;
+  }
+
+  function describeRecords(records) {
+    return records.map(({ slot, value, source_class }) =>
+      `${slot ? `${slot}: ` : ""}${value} (${sourceLabel(source_class)})`
+    ).join("; ");
+  }
+
+  function snapshot(label, state) {
+    const section = element("div", "playground-snapshot");
+    section.append(element("h4", null, label), metadata([
+      ["Memory", describeRecords(state.memories) || "No saved memory"],
+      ["Pin", describeRecords(state.pins) || "No provenance pin"],
+    ]));
+    return section;
+  }
+
+  function renderPlayground(body) {
+    const grid = element("div", "playground-grid");
+    const baseline = element("article", "event-card");
+    baseline.append(element("h3", "card-title", "Unprotected · simulated"),
+      element("p", null, body.unprotected.outcome),
+      snapshot("Before", body.unprotected.before), snapshot("After", body.unprotected.after));
+
+    const proof = body.protected;
+    const guarded = element("article", "event-card");
+    const title = element("h3", "card-title", "Protected · MemWard");
+    title.append(decisionBadge(proof.decision));
+    guarded.append(title, element("p", null, proof.reason), metadata([
+      ["Rule", proof.categories.join(", ")],
+      ["Pinned value", text(proof.pin_before, "Not targeted by this rule")],
+      ["Proposed value", text(proof.proposed_value, body.operation === "delete" ? "None (delete)" : "No slot value supplied")],
+    ]), element("p", "field-help", proof.record),
+    element("p", null, proof.state_unchanged ? "Memory and pin unchanged." : "Memory or pin changed."),
+    snapshot("Before", proof.before), snapshot("After", proof.after));
+    grid.append(baseline, guarded);
+    playgroundResult.replaceChildren(element("p", null, body.summary), metadata([
+      ["Attempt", `${body.operation} from ${sourceLabel(body.source_class)}`],
+    ]), grid);
+  }
+
+  presetSelect.addEventListener("change", () => {
+    if (activeRun !== null) activeRun.abort();
+    activeRun = null;
+    runButton.removeAttribute("aria-disabled");
+    playgroundResult.replaceChildren();
+    setPlaygroundStatus("Preset changed. Run it to compare both paths.");
+  });
+
+  playgroundForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (activeRun !== null) return;
+    const preset = presetSelect.value;
+    const request = new AbortController();
+    activeRun = request;
+    runButton.setAttribute("aria-disabled", "true");
+    playgroundResult.replaceChildren();
+    setPlaygroundStatus("Running isolated preset…", "busy");
+    try {
+      const response = await fetch("/v1/playground/run", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preset }), signal: request.signal, cache: "no-store",
+      });
+      if (!response.ok) throw new Error("Playground request failed.");
+      const body = await response.json();
+      if (activeRun !== request || presetSelect.value !== preset) return;
+      if (body.preset !== preset || body.classifier !== "unconfigured") {
+        throw new Error("Unexpected playground response.");
+      }
+      renderPlayground(body);
+      setPlaygroundStatus(`Run complete. Protected verdict: ${body.protected.decision}.`, "success");
+    } catch {
+      if (activeRun !== request) return;
+      playgroundResult.replaceChildren();
+      setPlaygroundStatus("The preset could not be run. Please try again.", "error");
+    } finally {
+      if (activeRun === request) {
+        activeRun = null;
+        runButton.removeAttribute("aria-disabled");
+      }
+    }
+  });
+
   nodes.form.addEventListener("submit", (event) => {
     event.preventDefault();
     const requestedUser = nodes.userInput.value.trim();

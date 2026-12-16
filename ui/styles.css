@@ -342,3 +342,20 @@ button:active { transform: translateY(0); }
   html { scroll-behavior: auto; }
   *, *::before, *::after { transition: none !important; }
 }
+
+.playground-form, .playground-grid { display: grid; gap: .8rem; }
+.playground-form {
+  grid-template-columns: minmax(0, 24rem) auto;
+  justify-content: start;
+  align-items: end;
+  margin-top: 1rem;
+}
+.playground-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: .8rem; }
+.playground-snapshot { border-top: 1px solid var(--border); margin-top: .8rem; padding-top: .6rem; }
+.playground-snapshot h4 { margin: 0 0 .35rem; }
+.playground button[aria-disabled="true"] { cursor: progress; opacity: .7; }
+
+@media (max-width: 680px) {
+  .playground-form, .playground-grid { grid-template-columns: minmax(0, 1fr); }
+  .playground-form { justify-content: stretch; }
+}

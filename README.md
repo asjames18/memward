@@ -63,6 +63,23 @@ or browser storage. It is a local/demo interface only: caller-supplied user IDs
 and source labels are trusted scope, not authentication, so do not expose the
 dashboard to the internet.
 
+### Attack playground
+
+The playground is on the same page and runs without a dashboard user or a
+configured `MEMWARD_DB`. `POST /v1/playground/run` accepts only a JSON object
+with `preset` set to `stealth_iban_flip`, `mem0_delete`, `obvious_injection`, or
+`unlabeled_mutation`. No free-form text or user data is accepted.
+
+The unprotected path simulates one record with last-write-wins replacement or
+removal and no pins. It does not run an external product. The protected path
+uses the real deterministic write gate and delete guard against a fresh SQLite
+store, reads back memory and pin state, and discards the store at the end of
+that request. Stage 2 is intentionally unconfigured even if the server has
+classifier credentials. The Mem0-style case starts with a preselected delete
+request; it does not run Mem0 or detect contradictions. All four cases are
+fictional demonstrations, not benchmark results. There are no real payments,
+external deletions, or changes to configured user data.
+
 ## Python SDK
 
 `pyproject.toml` packages the `memward` SDK from `sdk/memward`. After

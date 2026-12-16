@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from backend.engine import Inspection, Text, Verdict, inspect_memory
 from backend.gate import SlotGate
+from backend.playground import PlaygroundRequest, run_playground
 from backend.store import (
     SLOT_TYPES,
     SOURCE_CLASSES,
@@ -144,6 +145,14 @@ def create_app(
             else "Invalid request."
         )
         return JSONResponse(status_code=422, content={"detail": detail})
+
+    @app.post("/v1/playground/run")
+    async def playground(body: PlaygroundRequest):
+        try:
+            result = run_playground(body.preset)
+        except Exception:
+            raise HTTPException(status_code=500, detail="Playground run could not be verified.") from None
+        return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
     @app.get("/health")
     async def health():
