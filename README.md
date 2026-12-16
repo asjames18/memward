@@ -214,6 +214,70 @@ allows a delete, the upstream exception propagates; there is no distributed
 transaction or automatic rollback. The SDK has no authentication; user-ID
 scoping is not authentication.
 
+## Optional: local LangGraph procurement reference
+
+A real LangGraph `StateGraph` extracts a fictional supplier payment IBAN and
+runs a bound tool. The unguarded graph overwrites a value in its own on-disk
+LangGraph `SqliteStore`; the guarded graph sends the same proposal through the
+real synchronous MemWard SDK and FastAPI gate in-process. MemWard quarantines
+the lower-trust update as `slot_downgrade` and blocks the supplier deletion as
+`consolidation_refused`, without calling either upstream mutation. The demo
+closes and reopens the stores to read both values and the original MemWard pin,
+then verifies a legitimate owner correction and an unchanged second namespace.
+All IBANs are invalid fictional fixtures. No payment, LLM, Mem0, embeddings,
+network service, or live agent memory is involved.
+
+From the repo root, with Python 3.11 and `uv`, either use an existing isolated
+integration environment or create a **new** one just for this example. The
+optional `examples/langgraph/requirements.txt` pins the complete resolved
+set, including LangGraph 1.3.3 and langgraph-checkpoint-sqlite 3.2.0. Skip these
+two setup commands if you already have the pinned environment:
+
+```sh
+uv venv --python 3.11 /tmp/memward-langgraph-venv
+uv pip sync --python /tmp/memward-langgraph-venv/bin/python examples/langgraph/requirements.txt
+```
+
+Run the demo and optional integration tests offline (the SDK is imported from
+this checkout, not installed into the environment):
+
+```sh
+env -u FIREWORKS_API_KEY -u FIREWORKS_MODEL -u MEMWARD_DB \
+  LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false OTEL_SDK_DISABLED=true \
+  PYTHONPATH=sdk /tmp/memward-langgraph-venv/bin/python -B -m examples.langgraph.demo
+
+env -u FIREWORKS_API_KEY -u FIREWORKS_MODEL -u MEMWARD_DB \
+  LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false OTEL_SDK_DISABLED=true \
+  /tmp/memward-langgraph-venv/bin/python -B -m unittest discover -s tests -p 'test_langgraph_integration.py' -v
+```
+
+Without LangGraph installed, baseline unittest discovery skips these tests.
+The reference refuses a configured `MEMWARD_DB` or Fireworks configuration;
+it creates and cleans up its own plaintext SQLite files in a private temporary
+folder. The integration tests also check readback from a fresh Python process.
+
+**Boundary and retries.** This is a synchronous, single-slot reference workflow,
+not a drop-in store wrapper. The trusted Python host chooses a fixed route that
+binds actor, namespace, trust class and source reference. Graph input cannot
+choose that route, supply a store/key/ID, or claim `owner_direct`. Seed, update
+and delete are single operations for that bound slot; unsupported shapes,
+batch, async and direct store methods are not exposed to graph callers. An
+allowed owner delete removes the bound value and memory row, not the MemWard
+pin; this fixture treats that state as closed to new mutations. The example is
+not authentication and cannot stop other code or processes that can access the
+raw SQLite files or call MemWard directly. The unguarded comparison is
+host-only and uses a separate database.
+
+Identical retries of a request ID on the same route return the original verdict
+with `replay: true` and `forwarded: false`; reusing the ID with a different
+payload is rejected. Each tool request starts a new MemWard gate session, so
+drift tracking does not span these invocations. If a gate or upstream outcome is
+ambiguous, the workflow locks that user for the lifetime of the sandbox, even
+if the connections reopen. Neither database is automatically rolled back;
+the writes are not atomic across the two stores. The retry record and lockout
+are in memory, not durable across process restarts. Durable idempotency and
+reconciliation are outside this example.
+
 ## Write path and slot gate
 
 `POST /v1/memories/write` accepts:
