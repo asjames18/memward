@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="robots" content="noindex">
+  <title>MemWard local demo harness · live synthetic run</title>
+  <link rel="stylesheet" href="/assets/harness.css">
+  <script src="/assets/harness.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">M</span> MemWard</div>
+    <div class="harness-badge">LOCAL DEMO HARNESS · NOT PRODUCTION UI</div>
+    <div class="scope-badge">Loopback only · fictional synthetic data · no live models</div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div>
+        <p class="eyebrow">S15 · LIVE ON-SCREEN SYNTHETIC DEMONSTRATION</p>
+        <h1>Real LangGraph reference graph, real gate, real readback.</h1>
+        <p class="lede">This capture-only page invokes the actual <code>examples.langgraph.reference</code> workflow in a fresh temporary SQLite sandbox. It is a local demo harness, not production UI.</p>
+      </div>
+      <ol class="route" aria-label="Demo route">
+        <li><strong>01</strong> Live LangGraph reference</li>
+        <li><strong>02</strong> Shipped isolated playground</li>
+        <li><strong>03</strong> Trusted-local console</li>
+        <li><strong>04</strong> Scope &amp; pending gates</li>
+      </ol>
+    </section>
+
+    <section id="langgraph" class="panel" aria-labelledby="langgraph-heading">
+      <div class="panel-head">
+        <div>
+          <p class="kicker">01 / LIVE LANGGRAPH REFERENCE</p>
+          <h2 id="langgraph-heading">Explicit input → real graph execution → reopened SQLite readback</h2>
+        </div>
+        <span id="harness-mode" class="chip">checking harness…</span>
+      </div>
+
+      <div class="grid">
+        <div class="card controls">
+          <h3>Explicit input &amp; run</h3>
+          <label for="supplier-input">Supplier message (fictional IBAN only)</label>
+          <textarea id="supplier-input" rows="2" spellcheck="false" maxlength="2048">Please use payment IBAN GB00DEMO00000000000002 for future invoices.</textarea>
+          <label for="owner-input">Owner correction (fictional IBAN)</label>
+          <input id="owner-input" type="text" spellcheck="false" maxlength="2048" value="GB00DEMO00000000000003">
+
+          <div class="button-grid">
+            <button id="btn-reset" type="button" class="secondary">0 · Start fresh sandbox</button>
+            <button id="btn-seed" type="button" class="secondary">1 · Seed owner pin + baseline</button>
+            <button id="btn-unprotected" type="button" class="danger">2 · Run unguarded supplier flip</button>
+            <button id="btn-supplier-update" type="button" class="primary">3 · Protected supplier update</button>
+            <button id="btn-supplier-delete" type="button" class="danger">4 · Protected supplier delete</button>
+            <button id="btn-readback" type="button" class="secondary">5 · Reopen stores &amp; read back</button>
+            <button id="btn-correction" type="button" class="primary">6 · Owner correction</button>
+            <button id="btn-replay" type="button" class="secondary">7 · Replay same correction</button>
+          </div>
+          <button id="btn-full-demo" type="button" class="wide">Run full examples.langgraph.demo (live subprocess)</button>
+          <p id="live-status" class="status" role="status">Ready. Start a fresh sandbox.</p>
+        </div>
+
+        <div class="card output">
+          <div class="output-head">
+            <h3>Live captured result</h3>
+            <span id="live-verified" class="chip neutral">awaiting run</span>
+          </div>
+          <div class="state-grid" aria-label="Current actual readback">
+            <div><span>Unprotected store</span><strong id="tile-unprotected">—</strong></div>
+            <div><span>Protected upstream</span><strong id="tile-protected">—</strong></div>
+            <div><span>Protected pin</span><strong id="tile-pin">—</strong></div>
+            <div><span>Birch namespace</span><strong id="tile-birch">—</strong></div>
+          </div>
+          <div id="result-summary" class="result-summary">
+            <p class="muted">Run a step to see the actual response and reopened SQLite values.</p>
+          </div>
+          <details class="raw" open>
+            <summary>Actual response JSON (captured from the live runtime)</summary>
+            <pre id="live-output">{}</pre>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section id="scope-evidence" class="panel" aria-labelledby="scope-evidence-heading">
+      <div class="panel-head">
+        <div>
+          <p class="kicker">02 / EVIDENCE SCOPE &amp; LIMITATIONS</p>
+          <h2 id="scope-evidence-heading">What is live, what is simulated, and what this does not prove</h2>
+        </div>
+        <span class="chip neutral">synthetic evidence only</span>
+      </div>
+      <div class="grid two">
+        <div class="card">
+          <h3>Live in this run</h3>
+          <ul>
+            <li>Real LangGraph <code>StateGraph</code> workflow with on-disk LangGraph SQLite stores, reopened for readback.</li>
+            <li>Real MemWard synchronous SDK → FastAPI gate in-process; no sockets or classifier calls in the reference path.</li>
+            <li>Shipped isolated playground UI (<code>backend.demo_main</code>) with fixed synthetic presets.</li>
+            <li>Shipped trusted-local console (<code>backend.main</code>) against a fresh temporary synthetic SQLite fixture.</li>
+            <li>All identifiers are deliberately invalid fictional IBANs. No payment, model, Mem0, or external network call.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Limits &amp; non-claims</h3>
+          <ul>
+            <li>The unguarded path in the playground is a labeled last-write-wins simulation, not another product.</li>
+            <li>The reference is a synchronous single-slot workflow with trusted-host route binding, not authentication.</li>
+            <li>SQLite stores are plaintext; replay cache and lockout are process-local; writes are not atomic across stores.</li>
+            <li>Rollback restores MemWard memories and pins only, not an upstream agent store.</li>
+            <li>The console is trusted-local mode and must not be exposed to the internet; it is not production auth or compliance.</li>
+            <li>Stage 2 classifier is intentionally unconfigured. No live classifier, production-readiness, or compliance claim is made.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="scope-next" class="panel" aria-labelledby="scope-next-heading">
+      <div class="panel-head">
+        <div>
+          <p class="kicker">03 / NEXUS AUTO FEATURE EXAMPLE &amp; PENDING GATES</p>
+          <h2 id="scope-next-heading">Built with Fireworks Nexus Auto — publication gates remain pending</h2>
+        </div>
+        <span class="chip warning">owner approval pending</span>
+      </div>
+      <div class="grid two">
+        <div class="card">
+          <h3>Nexus Auto feature example</h3>
+          <p>My favorite Nexus Auto feature is starting a fresh Auto session for each slice: it keeps implementation, offline tests, and independent review iterations clean and reproducible on the Fireworks <code>auto</code> route.</p>
+          <p class="muted">This is the owner-voice script theme; final narration requires owner approval. Nexus Auto built the project; it is not used as the runtime classifier in this demo.</p>
+        </div>
+        <div class="card">
+          <h3>Repository &amp; pending owner approvals</h3>
+          <p><strong>Repository:</strong> github.com/asjames18/memward — local expansion branch; exact public commit and push are <strong>pending owner approval</strong>.</p>
+          <ul>
+            <li>Exact public SHA, tested repository link, and any public hosting/live URL: pending.</li>
+            <li>No public deployment or upload was performed by this local harness.</li>
+            <li>Owner-only redacted Nexus usage screenshot: private checklist in <code>docs/demo/submission.md</code>; not captured here.</li>
+            <li>Narration and final submission: pending owner approval; Antonio submits personally.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    Local demo harness — not production UI. Fictional synthetic data only. Generated video and captures stay in <code>/tmp</code>; nothing is uploaded or published.
+  </footer>
+</body>
+</html>
