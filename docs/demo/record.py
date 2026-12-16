@@ -3,13 +3,13 @@
 Run from the repository root with the existing LangGraph environment, outside
 any sandbox that denies loopback binding or Chromium startup:
 
-    env -u FIREWORKS_API_KEY -u FIREWORKS_MODEL -u MEMWARD_DB \
+    env -u FIREWORKS_API_KEY -u FIREWORKS_MODEL -u MEMWARD_DB -u MEMWARD_MODE \
       LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false OTEL_SDK_DISABLED=true \
       /tmp/memward-langgraph-venv/bin/python -B docs/demo/record.py
 
 The harness launches three loopback-only servers with fresh temporary SQLite
-files under /tmp, drives an installed Chromium through Playwright with native
-viewport-only video recording, verifies the actual captured responses and
+files under /tmp, drives an installed Chromium through Playwright and records viewport frames
+with Chromium CDP, verifies the actual captured responses and
 SQLite readback, and assembles a captioned 720p H.264 MP4 of at most 120s.
 Generated media and captures stay in /tmp and are never committed.
 """
@@ -321,6 +321,7 @@ def _probe_video(path: Path) -> dict:
         "height": video.get("height"),
         "duration": duration,
         "nb_frames": video.get("nb_frames"),
+        "stream_types": [stream.get("codec_type") for stream in streams],
         "size_bytes": path.stat().st_size,
     }
 
@@ -346,73 +347,117 @@ def _frame_timestamp_summary(path: Path) -> dict:
         "frame_count": len(stamps),
         "first_timestamp": stamps[0],
         "last_timestamp": stamps[-1],
-        "monotonic": all(b >= a for a, b in zip(stamps, stamps[1:])),
+        "monotonic": all(b > a for a, b in zip(stamps, stamps[1:])),
     }
 
 
 def _decode_check(path: Path) -> dict:
     proc = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(path), "-f", "null", "-"],
+        ["ffmpeg", "-v", "error", "-xerror", "-i", str(path), "-f", "null", "-"],
         capture_output=True, text=True, timeout=120, check=False,
     )
-    if proc.returncode != 0:
+    if proc.returncode != 0 or proc.stderr:
         raise RuntimeError(f"FFmpeg full decode failed for {path}: {proc.stderr.strip()[:500]}")
     return {"returncode": proc.returncode, "stderr": proc.stderr.strip()}
 
 
-def assemble_video(raw_video: Path, evidence: dict, output: Path, workdir: Path) -> dict:
-    """Add timestamps-derived captions and encode a <=120s 720p H.264 MP4."""
-    raw_probe = _probe_video(raw_video)
-    if raw_probe["width"] != 1280 or raw_probe["height"] != 720:
-        raise RuntimeError(
-            f"Raw Playwright video must be 1280x720, got {raw_probe['width']}x{raw_probe['height']}"
-        )
-    raw_duration = raw_probe["duration"]
-    if raw_duration <= 0:
-        raise RuntimeError("Raw video duration is not positive")
-    scaled_chapters = captioning.scale_chapters(
-        evidence["chapters"], float(evidence["duration_seconds"]), raw_duration
-    )
-    ass_text = captioning.build_ass(scaled_chapters, raw_duration)
+FPS = 24
+MAX_FRAME_BYTES = 4 * 1024 * 1024
+MAX_CAPTURE_BYTES = 512 * 1024 * 1024
+MAX_CAPTURE_FRAMES = 7200
+PNG_720P_HEADER = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000500000002d0")
+
+
+def _screencast_timeline(manifest: Path, evidence: dict) -> tuple[Path, dict]:
+    """Build a bounded FFconcat input with millisecond PTS from real PNG frames."""
+    if manifest.stat().st_size > 1024 * 1024:
+        raise RuntimeError("Screencast manifest too large")
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    duration = raw.get("duration_ms")
+    frames = raw.get("frames")
+    if (raw.get("version") != 1 or type(duration) is not int
+            or not 0 < duration <= int(captioning.MAX_DURATION * 1000)
+            or evidence["duration_seconds"] != duration / 1000
+            or not isinstance(frames, list) or not 2 <= len(frames) <= MAX_CAPTURE_FRAMES
+            or type(raw.get("acknowledged")) is not int or raw["acknowledged"] < len(frames)):
+        raise RuntimeError("Invalid screencast manifest metadata")
+
+    stamps = [row["t_ms"] for row in frames]
+    if (any(type(t) is not int for t in stamps) or stamps[0] != 0 or stamps[-1] >= duration
+            or not all(a < b for a, b in zip(stamps, stamps[1:]))):
+        raise RuntimeError("Invalid screencast frame timeline")
+    timeline = ["ffconcat version 1.0"]
+    total_bytes = 0
+    for index, (row, end) in enumerate(zip(frames, stamps[1:] + [duration])):
+        name = f"{index:05d}.png"
+        frame = manifest.parent / name
+        if row["file"] != name or frame.is_symlink() or not frame.is_file():
+            raise RuntimeError("Missing or unexpected viewport frame path")
+        size = frame.stat().st_size
+        total_bytes += size
+        if not 33 <= size <= MAX_FRAME_BYTES or size != row["bytes"] or total_bytes > MAX_CAPTURE_BYTES:
+            raise RuntimeError("Invalid screencast frame size")
+        with frame.open("rb") as stream:
+            if stream.read(len(PNG_720P_HEADER)) != PNG_720P_HEADER:
+                raise RuntimeError("Expected a 1280x720 PNG screencast frame")
+        timeline += [f"file {name}", "option framerate 1000", f"duration {(end - stamps[index]) / 1000:.3f}"]
+    if total_bytes != raw.get("bytes"):
+        raise RuntimeError("Screencast byte count mismatch")
+    # End marker for the last still interval. References existing pixels, no
+    # extra PNG is written and the marker itself is excluded from the MP4.
+    timeline += [f"file {frames[-1]['file']}", "option framerate 1000"]
+    concat = manifest.with_name("timeline.ffconcat")
+    with concat.open("x", encoding="ascii") as stream:
+        stream.write("\n".join(timeline) + "\n")
+    return concat, {"frames": len(frames), "bytes": total_bytes, "duration_ms": duration,
+                    "last_frame_ms": stamps[-1], "acknowledged": raw["acknowledged"]}
+
+
+def assemble_video(manifest: Path, evidence: dict, output: Path, workdir: Path) -> dict:
+    """Encode viewport frames and captions on the same monotonic capture timeline."""
+    concat, raw_capture = _screencast_timeline(manifest, evidence)
+    # Floor to a whole output frame, never stretching or overshooting the clock.
+    count = raw_capture["duration_ms"] * FPS // 1000
+    duration = count / FPS
+    chapters = evidence["chapters"]
+    if (not chapters or chapters[0]["t"] != 0 or not 0 <= chapters[-1]["t"] < duration
+            or not all(a["t"] < b["t"] for a, b in zip(chapters, chapters[1:]))):
+        raise RuntimeError("Chapter timeline falls outside the encoded capture")
     ass_path = workdir / "captions.ass"
-    if ":" in str(ass_path) or "," in str(ass_path):
-        raise RuntimeError("Temporary ASS path must not contain filter delimiters")
-    ass_path.write_text(ass_text, encoding="utf-8")
+    ass_path.write_text(captioning.build_ass(chapters, duration), encoding="utf-8")
 
+    # Use a relative ASS filename so user-provided run paths cannot be parsed
+    # as filter syntax. The concat source references only generated PNG names.
     cmd = [
-        "ffmpeg", "-v", "error", "-y", "-i", str(raw_video),
-        "-vf", f"drawbox=x=0:y=606:w=iw:h=114:color=0x060c17@0.82:t=fill,ass={ass_path}",
-        "-t", f"{captioning.MAX_DURATION:.3f}",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "20",
-        "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an",
-        str(output),
+        "ffmpeg", "-v", "error", "-xerror", "-n", "-f", "concat", "-safe", "0",
+        "-i", str(concat),
+        "-vf", f"fps={FPS}:start_time=0:round=up,"
+        "drawbox=x=0:y=606:w=iw:h=114:color=0x060c17@0.82:t=fill,ass=captions.ass",
+        "-frames:v", str(count), "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", str(output),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
-    if proc.returncode != 0:
+    proc = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, timeout=300, check=False)
+    if proc.returncode != 0 or proc.stderr:
         raise RuntimeError(f"FFmpeg caption assembly failed: {proc.stderr.strip()[:600]}")
-    if not output.exists() or output.stat().st_size <= 0:
-        raise RuntimeError("FFmpeg did not produce a nonempty output video")
-
     final_probe = _probe_video(output)
-    if final_probe["codec_name"] != "h264":
-        raise RuntimeError(f"Final video codec must be h264, got {final_probe['codec_name']}")
-    if final_probe["width"] != 1280 or final_probe["height"] != 720:
-        raise RuntimeError(
-            f"Final video must be 1280x720, got {final_probe['width']}x{final_probe['height']}"
-        )
-    if final_probe["duration"] > captioning.MAX_DURATION + 0.05:
-        raise RuntimeError(f"Final video exceeds 120s: {final_probe['duration']}")
+    if (final_probe["codec_name"] != "h264" or final_probe["stream_types"] != ["video"]
+            or (final_probe["width"], final_probe["height"]) != (1280, 720)
+            or not 0 < final_probe["duration"] <= captioning.MAX_DURATION
+            or abs(final_probe["duration"] - duration) > 0.001):
+        raise RuntimeError(f"Unexpected final video format or duration: {final_probe}")
     decode = _decode_check(output)
     timestamps = _frame_timestamp_summary(output)
-    if not timestamps["monotonic"]:
-        raise RuntimeError("Decoded frame timestamps are not monotonic")
+    if (not timestamps["monotonic"] or timestamps["frame_count"] != count
+            or timestamps["first_timestamp"] != 0
+            or abs(timestamps["last_timestamp"] - (count - 1) / FPS) > 0.000001):
+        raise RuntimeError("Decoded frame timestamps do not match the capture timeline")
     return {
-        "raw_probe": raw_probe,
+        "raw_capture": raw_capture,
         "final_probe": final_probe,
         "decode": decode,
         "timestamps": timestamps,
         "ass_path": str(ass_path),
-        "scaled_chapters": scaled_chapters,
+        "chapters": chapters,
         "ffmpeg_command": cmd,
     }
 
@@ -421,7 +466,10 @@ def _extract_sample_frames(video: Path, chapters: list[dict], frames_dir: Path) 
     frames_dir.mkdir(parents=True, exist_ok=True)
     written = []
     for index, chapter in enumerate(chapters):
-        t = max(0.0, float(chapter["t"]))
+        # Sample after painting, within this chapter's actual display interval.
+        t = float(chapter["t"])
+        hold = float(chapters[index + 1]["t"]) - t if index + 1 < len(chapters) else 1
+        t += min(0.5, hold / 2)
         target = frames_dir / f"{index:02d}-{chapter['id']}.png"
         subprocess.run(
             ["ffmpeg", "-v", "error", "-y", "-ss", f"{t:.2f}", "-i", str(video),
@@ -470,10 +518,20 @@ def main() -> None:
     recorder = _require_tool("record_demo.cjs", HERE / "record_demo.cjs")
     harness = _require_tool("harness_server.py", HERE / "harness_server.py")
 
-    workdir = Path(tempfile.mkdtemp(prefix="memward-s15-", dir="/tmp"))
-    if args.workdir is not None:
+    destinations = (output, evidence_path, probe_path, frames_dir)
+    if (len(set(destinations)) != len(destinations)
+            or any(a in b.parents for a in destinations for b in destinations)
+            or any(target.exists() for target in destinations)):
+        raise RuntimeError("Choose distinct, fresh paths for video, evidence, probe and samples")
+    if args.workdir is None:
+        workdir = Path(tempfile.mkdtemp(prefix="memward-s15-", dir="/tmp"))
+    else:
         workdir = captioning.ensure_temp_output(args.workdir, ROOT)
-        workdir.mkdir(parents=True, exist_ok=True)
+        if any(workdir == target or target in workdir.parents or workdir in target.parents
+               for target in destinations):
+            raise RuntimeError("Workdir must be separate from output paths")
+        workdir.mkdir(mode=0o700, parents=True)
+    recorder_evidence_path = workdir / "recorder-evidence.json"
     video_dir = workdir / "video"
     log_dir = workdir / "logs"
     db_path = workdir / "console.sqlite3"
@@ -527,37 +585,50 @@ def main() -> None:
             "MEMWARD_DEMO_PLAYGROUND_URL": f"http://127.0.0.1:{playground_port}",
             "MEMWARD_DEMO_CONSOLE_URL": f"http://127.0.0.1:{console_port}",
             "MEMWARD_DEMO_VIDEO_DIR": str(video_dir),
-            "MEMWARD_DEMO_EVIDENCE": str(evidence_path),
+            "MEMWARD_DEMO_EVIDENCE": str(recorder_evidence_path),
             "MEMWARD_DEMO_CHROMIUM": chromium,
             "MEMWARD_DEMO_PLAYWRIGHT": playwright,
         })
-        subprocess.run([node, recorder], cwd=ROOT, env=node_env, check=True, timeout=360)
+        subprocess.run([node, recorder], cwd=ROOT, env=node_env, check=True, timeout=155)
     finally:
         _stop(processes)
 
-    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    evidence = json.loads(recorder_evidence_path.read_text(encoding="utf-8"))
     evidence["console_seed"] = console_seed
     evidence["console_readback"] = verify_console_readback(db_path)
     checks = captioning.verify_evidence(evidence, ROOT)
     evidence["orchestrator_checks"] = checks
-    evidence_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
 
-    raw_video = Path(evidence["raw_video_path"])
-    if not raw_video.exists():
-        raise RuntimeError(f"Recorded raw video is missing: {raw_video}")
-    media = assemble_video(raw_video, evidence, output, workdir)
-    frames = _extract_sample_frames(output, media["scaled_chapters"], frames_dir)
+    manifest = Path(evidence["frame_manifest_path"])
+    if manifest != video_dir / "frames.json":
+        raise RuntimeError("Screencast manifest is outside this run's capture directory")
+    # Keep unchecked media internal to this run. Publish only after readback,
+    # full decode, timeline checks and extraction all succeed.
+    candidate = workdir / "candidate.mp4"
+    media = assemble_video(manifest, evidence, candidate, workdir)
+    samples = workdir / "samples"
+    frames = _extract_sample_frames(candidate, media["chapters"], samples)
+    media["final_probe"]["path"] = str(output)
     probe_report = {
         "output": str(output),
         "evidence": str(evidence_path),
-        "raw_video": str(raw_video),
-        "frames": frames,
+        "frame_manifest": str(manifest),
+        "frames": [str(frames_dir / Path(frame).name) for frame in frames],
         **media,
         "tools": {"ffmpeg": ffmpeg, "ffprobe": ffprobe, "node": node,
                   "chromium": chromium, "playwright": playwright},
         "scope": "local synthetic loopback demo; no live model, classifier, Mem0, payment, or external network",
     }
-    probe_path.write_text(json.dumps(probe_report, indent=2) + "\n", encoding="utf-8")
+    frames_dir.mkdir(parents=True)
+    for frame in samples.iterdir():
+        os.rename(frame, frames_dir / frame.name)
+    samples.rmdir()
+    for destination, data in ((evidence_path, evidence), (probe_path, probe_report)):
+        with destination.open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps(data, indent=2) + "\n")
+    os.link(candidate, output)  # Fail rather than overwrite, even if output appeared mid-run.
+    candidate.unlink()
+    recorder_evidence_path.unlink()
     print(json.dumps({
         "ok": True,
         "output": str(output),
@@ -567,7 +638,7 @@ def main() -> None:
         "duration_seconds": media["final_probe"]["duration"],
         "resolution": f"{media['final_probe']['width']}x{media['final_probe']['height']}",
         "codec": media["final_probe"]["codec_name"],
-        "chapters": len(media["scaled_chapters"]),
+        "chapters": len(media["chapters"]),
         "orchestrator_checks": len(checks),
     }, indent=2))
 

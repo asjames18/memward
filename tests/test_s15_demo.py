@@ -42,7 +42,7 @@ def _sample_evidence(captioning):
         "mode": "local synthetic demo harness; loopback only",
         "external_requests": [],
         "duration_seconds": float(len(chapters)),
-        "raw_video_path": "/tmp/memward-s15-sample.webm",
+        "frame_manifest_path": "/tmp/memward-s15-sample/frames.json",
         "verifications": [{"name": "sample", "ok": True}],
         "captures": {
             "langgraph": {
@@ -283,10 +283,7 @@ class DemoHarnessStaticTests(unittest.TestCase):
             {"id": chapter_id, "title": chapter_id, "t": float(index * 2)}
             for index, chapter_id in enumerate(c.REQUIRED_CHAPTERS)
         ]
-        scaled = c.scale_chapters(chapters, 100.0, 110.0)
-        self.assertEqual(scaled[0]["t"], 0.0)
-        self.assertLessEqual(scaled[-1]["t"], 110.0)
-        ass = c.build_ass(scaled, 130.0)
+        ass = c.build_ass(chapters, 130.0)
         self.assertIn("Style: Caption", ass)
         self.assertIn("Style: Watermark", ass)
         self.assertIn(c.WATERMARK, ass)
@@ -295,7 +292,7 @@ class DemoHarnessStaticTests(unittest.TestCase):
                 end = line.split(",")[2]
                 self.assertLessEqual(end, "0:02:00.00")
         with self.assertRaises(ValueError):
-            c.build_ass(scaled, 30.0, {"intro": "only one"})
+            c.build_ass(chapters, 30.0, {"intro": "only one"})
         with self.assertRaises(ValueError):
             c.ensure_temp_output(ROOT / "docs/demo/out.mp4", ROOT)
         with self.assertRaises(ValueError):
@@ -308,7 +305,8 @@ class DemoHarnessStaticTests(unittest.TestCase):
         self.assertGreater(len(checks), 20)
         for mutate in (
             lambda e: e.__setitem__("external_requests", ["https://example.invalid"]),
-            lambda e: e.__setitem__("raw_video_path", str(ROOT / "docs/demo/out.webm")),
+            lambda e: e.__setitem__("frame_manifest_path", str(ROOT / "docs/demo/frames.json")),
+            lambda e: e["chapters"][-1].__setitem__("t", e["duration_seconds"]),
             lambda e: e["captures"]["langgraph"]["unprotected"]["body"].__setitem__(
                 "after_reopen", ORIGINAL),
             lambda e: e["verifications"][0].__setitem__("ok", False),
@@ -369,34 +367,121 @@ class DemoHarnessStaticTests(unittest.TestCase):
             self.assertGreater(port, 0)
             self.assertLessEqual(port, 65535)
 
-    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
-                         "FFmpeg is unavailable for media assembly test")
-    def test_media_assembly_pipeline_with_temp_clip(self):
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("node", "ffmpeg", "ffprobe")),
+                         "Installed Node and FFmpeg tools required for media pipeline test")
+    def test_screencast_media_pipeline_with_synthetic_events(self):
         with tempfile.TemporaryDirectory(prefix="memward-s15-media-", dir="/tmp") as directory:
             work = Path(directory)
-            raw = work / "raw.mp4"
-            subprocess.run([
-                "ffmpeg", "-v", "error", "-y", "-f", "lavfi",
-                "-i", "color=c=0x0c1729:s=1280x720:r=25:d=2",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast", str(raw),
-            ], check=True, capture_output=True, text=True, timeout=60)
+            raw = work / "raw"
+            raw.mkdir()
+            for color in ("red", "lime", "blue"):
+                subprocess.run([
+                    "ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color={color}:1280x720",
+                    "-frames:v", "1", "-threads", "1", str(work / f"{color}.png"),
+                ], check=True, capture_output=True, timeout=30)
+
+            # Synthetic events only: exercise the actual writer, ACK protocol,
+            # shared monotonic clock, end marker and repeated visual holds.
+            script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { EventEmitter } = require('node:events');
+const { startScreencast } = require(process.argv[1]);
+const dir = process.argv[2];
+let now = 1000000;
+let aborted = 0;
+class Cdp extends EventEmitter {
+  constructor() { super(); this.acks = []; }
+  frame(color, id) {
+    const data = fs.readFileSync(path.join(dir, `${color}.png`)).toString('base64');
+    this.emit('Page.screencastFrame', { data, sessionId: id });
+  }
+  async send(method, args) {
+    if (method === 'Page.startScreencast') {
+      assert.equal(args.format, 'png');
+      this.frame('red', 1);
+    } else if (method === 'Page.screencastFrameAck') {
+      this.acks.push(args.sessionId);
+    } else if (method === 'Page.stopScreencast') {
+      this.frame('red', 4); // in-flight at stop: ACK, do not store
+    } else {
+      throw new Error(method);
+    }
+  }
+}
+(async () => {
+  const cdp = new Cdp();
+  const capture = await startScreencast(cdp, path.join(dir, 'raw'), () => aborted++, () => now);
+  now += 601; cdp.frame('lime', 2);
+  const firstMark = capture.elapsed();
+  now += 899; cdp.frame('blue', 3);
+  now += 899;
+  const result = await capture.stop();
+  assert.deepEqual(cdp.acks, [1, 2, 3, 4]);
+  assert.equal(aborted, 0);
+  assert.equal(result.frames, 3);
+
+  const limitDir = path.join(dir, 'limit');
+  fs.mkdirSync(limitDir);
+  const limited = new Cdp();
+  const timed = await startScreencast(limited, limitDir, () => aborted++, () => now);
+  now += 120000; limited.frame('lime', 2);
+  await assert.rejects(timed.stop(), /limit reached/);
+  assert.deepEqual(limited.acks, [1, 2]);
+  assert.deepEqual(fs.readdirSync(limitDir), ['00000.png']);
+  assert.equal(aborted, 1);
+  process.stdout.write(JSON.stringify({ result, firstMark }));
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+            node = subprocess.run([
+                "node", "-e", script, str(ROOT / "docs/demo/screencast.cjs"), str(work),
+            ], capture_output=True, text=True, timeout=15)
+            self.assertEqual(node.returncode, 0, node.stderr)
+            capture = json.loads(node.stdout)
+            manifest = Path(capture["result"]["manifest"])
             evidence = {
-                "duration_seconds": 2.0,
+                "duration_seconds": capture["result"]["durationSeconds"],
                 "chapters": [
                     {"id": "intro", "title": "intro", "t": 0.0},
-                    {"id": "scope_next", "title": "scope_next", "t": 1.0},
+                    {"id": "scope_next", "title": "scope_next", "t": capture["firstMark"]},
                 ],
             }
             output = work / "out.mp4"
-            media = self.record.assemble_video(raw, evidence, output, work)
+            media = self.record.assemble_video(manifest, evidence, output, work)
             self.assertEqual(media["final_probe"]["codec_name"], "h264")
             self.assertEqual(media["final_probe"]["width"], 1280)
             self.assertEqual(media["final_probe"]["height"], 720)
-            self.assertLessEqual(media["final_probe"]["duration"], 2.2)
+            self.assertAlmostEqual(media["final_probe"]["duration"], 57 / 24, places=3)
             self.assertEqual(media["decode"]["returncode"], 0)
             self.assertTrue(media["timestamps"]["monotonic"])
-            self.assertGreater(media["timestamps"]["frame_count"], 0)
-            self.assertTrue(Path(media["ass_path"]).exists())
+            self.assertEqual(media["timestamps"]["frame_count"], 57)
+            self.assertEqual(media["raw_capture"]["acknowledged"], 4)
+            self.assertEqual(media["raw_capture"]["frames"], 3)
+            self.assertEqual(media["chapters"][1]["t"], 0.601)
+            self.assertIn("Dialogue: 0,0:00:00.60,", Path(media["ass_path"]).read_text())
+            self.assertEqual(sorted(frame.name for frame in raw.glob("*.png")),
+                             ["00000.png", "00001.png", "00002.png"])
+
+            def dominant_channel(t):
+                pixel = subprocess.check_output([
+                    "ffmpeg", "-v", "error", "-ss", str(t), "-i", str(output),
+                    "-vf", "crop=2:2:10:10", "-frames:v", "1", "-pix_fmt", "rgb24",
+                    "-threads", "1", "-f", "rawvideo", "-",
+                ], timeout=15)[:3]
+                self.assertEqual(len(pixel), 3)
+                return pixel.index(max(pixel))
+
+            self.assertEqual([dominant_channel(t) for t in (0, 0.55, 0.63, 1.45, 1.50, 2.30)],
+                             [0, 0, 1, 1, 2, 2])
+            samples = self.record._extract_sample_frames(output, media["chapters"], work / "samples")
+            self.assertEqual(len(samples), 2)
+
+            corrupted = json.loads(manifest.read_text())
+            corrupted["frames"][-1]["t_ms"] = 0
+            manifest.write_text(json.dumps(corrupted))
+            with self.assertRaisesRegex(RuntimeError, "Invalid screencast frame timeline"):
+                self.record._screencast_timeline(manifest, evidence)
 
 
 @unittest.skipUnless(HAS_LANGGRAPH, "optional LangGraph integration: see examples/langgraph/requirements.txt")

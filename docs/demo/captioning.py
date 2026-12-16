@@ -157,28 +157,6 @@ def ass_escape(text: str) -> str:
     return r"\N".join(line.strip() for line in lines)
 
 
-def scale_chapters(chapters: list[dict], recorded_duration: float, video_duration: float) -> list[dict]:
-    """Map recorder wall-clock chapter times onto the actual video duration."""
-    if recorded_duration <= 0 or video_duration <= 0:
-        raise ValueError("durations must be positive")
-    if not chapters:
-        raise ValueError("chapters are required")
-    scale = video_duration / recorded_duration
-    scaled = []
-    previous = -1.0
-    for index, chapter in enumerate(chapters):
-        chapter_id = chapter.get("id")
-        if not isinstance(chapter_id, str) or not chapter_id:
-            raise ValueError("chapter id must be a nonempty string")
-        t = chapter.get("t")
-        if not isinstance(t, (int, float)) or t < 0:
-            raise ValueError("chapter time must be nonnegative")
-        mapped = 0.0 if index == 0 else max(previous, min(video_duration, float(t) * scale))
-        scaled.append({"id": chapter_id, "title": str(chapter.get("title", "")), "t": round(mapped, 2)})
-        previous = mapped
-    return scaled
-
-
 def build_ass(
     chapters: list[dict],
     video_duration: float,
@@ -273,11 +251,11 @@ def verify_evidence(evidence: dict, repo_root: Path) -> list[str]:
     ok("mode is local synthetic", "local synthetic" in str(evidence.get("mode", "")).lower())
     ok("no external browser requests", evidence.get("external_requests") == [])
     ok("positive recorded duration", isinstance(evidence.get("duration_seconds"), (int, float))
-       and evidence["duration_seconds"] > 0)
-    raw_video = evidence.get("raw_video_path")
-    ok("raw video recorded", isinstance(raw_video, str) and bool(raw_video))
-    ensure_temp_output(Path(raw_video), repo_root)
-    ok("raw video outside repository", True)
+       and 0 < evidence["duration_seconds"] <= MAX_DURATION)
+    manifest = evidence.get("frame_manifest_path")
+    ok("raw viewport frame manifest recorded", isinstance(manifest, str) and bool(manifest))
+    ensure_temp_output(Path(manifest), repo_root)
+    ok("frame manifest outside repository", True)
 
     verifications = evidence.get("verifications")
     ok("recorder verifications present", isinstance(verifications, list) and len(verifications) > 0)
@@ -394,10 +372,11 @@ def verify_evidence(evidence: dict, repo_root: Path) -> list[str]:
     chapters = evidence.get("chapters")
     ok("chapters present", isinstance(chapters, list) and len(chapters) > 0)
     ids = [row.get("id") for row in chapters if isinstance(row, dict)]
-    ok("all required chapters captured", all(required in ids for required in REQUIRED_CHAPTERS))
+    ok("all required chapters captured", ids == list(REQUIRED_CHAPTERS))
     times = [row.get("t") for row in chapters if isinstance(row, dict)]
-    ok("chapter timestamps ordered", all(isinstance(t, (int, float)) and t >= 0 for t in times)
-       and times == sorted(times))
+    ok("chapter timestamps ordered", times[0] == 0 and all(
+        isinstance(t, (int, float)) and 0 <= t < evidence["duration_seconds"] for t in times
+    ) and all(a < b for a, b in zip(times, times[1:])))
 
     serialized = json.dumps(evidence, sort_keys=True)
     for pattern in _SECRET_PATTERNS:

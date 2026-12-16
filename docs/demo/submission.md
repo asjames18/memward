@@ -4,7 +4,7 @@
 - **One-liner:** A write-time provenance gate that keeps agents from silently replacing trusted memory.
 - **Repository:** `github.com/asjames18/memward` — local expansion branch `phase2/real-integration`; exact public commit SHA, tested repository link, and push are **pending owner approval**.
 - **Live demo:** Pending owner approval; no public URL verified. Only loopback local runs are documented here.
-- **Video:** S15 live synthetic recording harness prepared; actual browser recording is **pending an approved local runtime launch outside the workspace sandbox** and has not been uploaded. No video URL exists in this draft.
+- **Video:** S15 live synthetic recording harness and CDP/system-FFmpeg recorder prepared; actual browser recording is **pending an approved local runtime launch outside the workspace sandbox** and has not been uploaded. No video URL exists in this draft.
 - **Official rules and submission guide (previously verified Dec 15, 2026 in `PHASE2-PROPOSAL.md`; re-check before submitting):**
   - Rules: https://ultra-fast-buildathon.fireworks.ai/rules — real run, explain limits, private redacted Nexus usage proof, public repo, one submission; token spend does not count as judging points.
   - Submission guide: https://ultra-fast-buildathon.fireworks.ai/what-to-submit — on-screen real input/result and a specific favorite Nexus feature example.
