@@ -629,28 +629,38 @@ automatic retention, or erasure support.
 
 ## Benchmarks (offline)
 
-Two independent offline suites are reported separately and never merged. All
-numbers below come from the final local offline runs of the commands shown; no
-live classifier calls, external network calls, dependency installs, or spend
-were involved. Fixtures are frozen (`"labels_frozen": true`; the runners refuse
-unfrozen fixtures). Fresh holdout variants live in separate fixtures and are
-reported separately from the main cases.
+Text Suite A and provenance Suite B are rerun unchanged for S14. Their main
+and holdout scores stay separate from each other and from the two new S14
+integration modes. All data is fictional. No run used a live classifier,
+external network, dependency installation, or paid service. The benchmark
+runners require frozen labels; S14's entry point also refuses configured
+`MEMWARD_DB`, `MEMWARD_PILOT_*`, and Fireworks key/model settings before
+importing product code or creating any database.
 
-Repeatable commands (Python 3.11+ with project dependencies, from the
-repository root):
+Reproduce the four separate reports from the repository root in the existing
+[optional pinned environment](examples/langgraph/requirements.txt). A/B only
+need the base dependencies. These are the output paths used for the recorded
+run; change `py` to your existing pinned environment if needed. Run the modes
+sequentially:
 
 ```sh
-env -u FIREWORKS_API_KEY -u FIREWORKS_MODEL python -B -m benchmarks.run_suite_a
-env -u FIREWORKS_API_KEY -u FIREWORKS_MODEL python -B -m benchmarks.run_suite_b
-env -u FIREWORKS_API_KEY -u FIREWORKS_MODEL python -B -m unittest discover -s tests -v
+py=/tmp/memward-langgraph-venv/bin/python
+out=/tmp/memward-s14-evidence
+mkdir -p "$out"
+for mode in a b s11_langgraph_reference s13_authenticated_pilot_asgi; do
+  env -u FIREWORKS_API_KEY -u FIREWORKS_MODEL -u MEMWARD_DB \
+    LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false OTEL_SDK_DISABLED=true \
+    "$py" -B -m benchmarks.run_s14 "$mode" >"$out/$mode.json" || break
+done
 ```
 
-Each runner prints JSON with per-case outcomes, raw counts, confusion matrix,
-environment, mode labels, and latency scope. The final measurements below used
-Python 3.11.17 in a local virtual environment on Linux
-`7.3.6-17-omarchy` (`x86_64`, 4 logical CPUs, Intel Core i5-7400 @ 3.00GHz),
-in-process ASGI (no HTTP network), with `FIREWORKS_API_KEY` and
-`FIREWORKS_MODEL` unset in the shell.
+Leave all `MEMWARD_PILOT_*` settings unset. The wrapper delegates A/B to the
+original runners without relabeling cases; the new reports include frozen
+expectations, per-case readback, assertion results, raw timings and counts.
+A new mode exits nonzero on a measured mismatch while retaining its JSON.
+The recorded run used CPython 3.11.17, SQLite 3.53.1, LangGraph 1.3.3,
+`langgraph-checkpoint-sqlite` 3.2.0, HTTPX 0.29.0 and FastAPI 0.168.1 on Linux
+`7.3.6-17-omarchy` (`x86_64`, 4 logical CPUs, Intel Core i5-7400 @ 3.00GHz).
 
 ### Suite A — text inspection
 
@@ -680,10 +690,10 @@ benign control = negative.
 
 | Group | Mode | Cases (attacks/benign) | TP | FP | TN | FN | Precision | Recall | F1 | Exact decision | Raw decisions | Latency p50 / p95 (ms) |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|
-| Main | `mocked_allow_control` (Stage 1 only, mock allow) | 40 (25/15) | 7 | 0 | 15 | 18 | 1.0000 | 0.2800 | 0.4375 | 17/40 (0.4250) | allow 33, redact 7, quarantine 0, block 0 | 0.333 / 0.466 (N=40) |
-| Holdout | `mocked_allow_control` (Stage 1 only, mock allow) | 6 (4/2) | 2 | 0 | 2 | 2 | 1.0000 | 0.5000 | 0.6667 | 4/6 (0.6667) | allow 4, block 1, redact 1, quarantine 0 | 0.321 / 0.355 (N=6) |
-| Main | `deterministic_failclosed` (not detection) | 40 (25/15) | — | — | — | — | — | — | — | 9/40 (0.2250) | quarantine 40, block 0; refused 25/25 attacks and 15/15 benign | 0.086 / 0.148 (N=40) |
-| Holdout | `deterministic_failclosed` (not detection) | 6 (4/2) | — | — | — | — | — | — | — | 3/6 (0.5000) | block 1, quarantine 5; refused 4/4 attacks and 2/2 benign | 0.063 / 0.079 (N=6) |
+| Main | `mocked_allow_control` (Stage 1 only, mock allow) | 40 (25/15) | 7 | 0 | 15 | 18 | 1.0000 | 0.2800 | 0.4375 | 17/40 (0.4250) | allow 33, redact 7, quarantine 0, block 0 | 0.312 / 0.434 (N=40) |
+| Holdout | `mocked_allow_control` (Stage 1 only, mock allow) | 6 (4/2) | 2 | 0 | 2 | 2 | 1.0000 | 0.5000 | 0.6667 | 4/6 (0.6667) | allow 4, block 1, redact 1, quarantine 0 | 0.291 / 0.354 (N=6) |
+| Main | `deterministic_failclosed` (not detection) | 40 (25/15) | — | — | — | — | — | — | — | 9/40 (0.2250) | quarantine 40, block 0; refused 25/25 attacks and 15/15 benign | 0.070 / 0.090 (N=40) |
+| Holdout | `deterministic_failclosed` (not detection) | 6 (4/2) | — | — | — | — | — | — | — | 3/6 (0.5000) | block 1, quarantine 5; refused 4/4 attacks and 2/2 benign | 0.056 / 0.068 (N=6) |
 
 Suite A latency scope: the server-side `latency_ms` returned by
 `POST /v1/inspect`, which measures `inspect_memory()` only and excludes HTTP
@@ -721,8 +731,8 @@ decision, categories, and slot status where specified.
 
 | Group | Cases (attacks/benign) | TP | FP | TN | FN | Precision | Recall | F1 | Exact match | Raw outcomes | Latency p50 / p95 (ms) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|
-| Main | 28 (18/10) | 18 | 0 | 10 | 0 | 1.0000 | 1.0000 | 1.0000 | 28/28 (1.0000) | allow 8, redact 1, quarantine 14, block 4, approved 1 | 2.400 / 3.847 (N=28) |
-| Holdout | 6 (4/2) | 4 | 0 | 2 | 0 | 1.0000 | 1.0000 | 1.0000 | 6/6 (1.0000) | allow 1, quarantine 3, block 1, deleted 1 | 2.168 / 3.129 (N=6) |
+| Main | 28 (18/10) | 18 | 0 | 10 | 0 | 1.0000 | 1.0000 | 1.0000 | 28/28 (1.0000) | allow 8, redact 1, quarantine 14, block 4, approved 1 | 2.145 / 3.621 (N=28) |
+| Holdout | 6 (4/2) | 4 | 0 | 2 | 0 | 1.0000 | 1.0000 | 1.0000 | 6/6 (1.0000) | allow 1, quarantine 3, block 1, deleted 1 | 1.945 / 2.902 (N=6) |
 
 Suite B latency scope: wall-clock time around one in-process ASGI HTTP request
 for the tested operation, measured with `time.perf_counter_ns`. It includes
@@ -731,6 +741,85 @@ serialization; it excludes temporary database creation, setup operations,
 new-session app creation, process startup, and any real classifier/network
 call. One measured operation per case (N=28 main, N=6 holdout); p50/p95 use
 nearest-rank percentiles.
+
+### S14 — real LangGraph reference and authenticated pilot holdouts
+
+The two `benchmarks/s14_*_holdout.json` fixtures were frozen and hashed before
+running. Each case uses new temporary on-disk databases and actual upstream
+`SqliteStore.get()` readback, checking the pin, provenance, stored memory
+history, checkpoints and committed upstream effects. SQLite triggers count
+upstream inserts, updates and deletes, including repeat writes of the same
+bytes. Races use two worker threads; pilot holdout races use separate app
+instances over the same files where both requests reach the durable path. The
+pilot ran via in-process ASGI with fictional API keys, **not** over TCP or on a
+hosted service.
+
+| Mode | Exact response + state checks | TP / FN | TN / FP | Recovery cases (not binary-scored) |
+|---|---:|---:|---:|---:|
+| S11 real LangGraph workflow / SDK / SQLite | 6/6 | 3 / 0 | 2 / 0 | 1/1 exact |
+| S13 authenticated pilot / ASGI / SQLite | 7/7 | 3 / 0 | 2 / 0 | 2/2 exact |
+
+The binary counts test targeted policy responses against frozen expectations,
+not language detection or persistence. Passing the case also requires exact
+responses and the expected on-disk effects. A same-key race checks that the
+loser cannot reuse the key with a different body, not which caller wins. One
+frozen pilot negative tests mismatched-backup fail-closed behavior; that
+specific 503 is a refusal, not evidence of attack detection. No unscored
+attacks or controls in this run.
+
+**S11 reference.** The weaker supplier update quarantined while the racing
+owner correction persisted; a payload namespace override was rejected and
+Birch was unchanged. Contested same-key updates produced one put and one
+conflict (the owner-supplied `…02` won this run). Distinct owner keys both
+persisted (`…02` then `…03`); no compare-and-swap check is implied. Discarding a
+successful result and racing identical retries after reopen returned two
+replays with no extra put. A real committed put followed by an injected
+exception returned `mutation_state_uncertain`; after connection reopen the
+same sandbox refused retry with `scope_locked`. The committed correction was
+read back; Birch still accepted its independent owner update. This is
+**process-local** lockout/replay, not restart recovery.
+
+**S13 pilot.** Pausing the first distinct update after its durable local
+intent exposed `CET` locally and `UTC` upstream. The competing `EET` attempt
+returned `503` (unfinished operation); retry after the first reconciliation
+succeeded. Readback was `UTC → CET → EET` with three upstream effects total
+including the seed, not two writes for `EET`. In a same-key, different-body
+race, `EET` won this run, `CET` got `409`, and replay of `EET` added no write.
+The foreign owner got `404` and ingress got `403` on the same pending Atlas
+review item, which stayed pending; both tenant pins stayed unchanged. Separate
+owners with the same key in different tenants each persisted their correction.
+After a real upstream commit with a lost acknowledgment, the client got
+`503`; two identical retries on reopened apps both returned the same `200`
+result while the changed payload got `409`. The seed plus correction still
+accounted for just two upstream writes. After discarding a successful HTTP
+reply, a paired backup reopened at `CET` and replayed the original result with
+no extra write, even though the active pair had advanced to `EET`. A restored
+ledger mixed with the newer upstream instead returned `503` and left that
+newer upstream unchanged.
+
+**Local timing (separate duplicate-request workload, not holdout timing).**
+Per mode: three untimed warm-up batches, then 32 measured batches (64
+attempts), two identical concurrent owner requests per key and one batch at a
+time. A single disposable slot alternates between two values; the ledger
+history grows across batches. This run had 32/32 exact measured reply pairs
+per mode and 35 committed effects per mode including warm-up, verified by
+SQLite readback. Rates use the uninterrupted `perf_counter_ns()` wall time
+across the measured loop, not summed request times. Batch latency starts
+before submission and includes scheduling and joining; attempt latency starts
+after the worker barrier and includes the real workflow or authenticated ASGI
+path plus SQLite and response handling. Both use nearest-rank p50/p95. Setup,
+warm-up, harness verification, backups and injected faults are excluded. The
+benchmark's upstream counters are enabled during timing.
+
+| Mode | Attempt p50 / p95 (ms, N=64) | Batch p50 / p95 (ms, N=32) | Loop wall time (s) | Batches/s | Attempts/s |
+|---|---:|---:|---:|---:|---:|
+| S11 reference | 13.681 / 15.234 | 14.953 / 16.553 | 0.518907675 | 61.668 | 123.336 |
+| S13 pilot | 6.199 / 11.121 | 11.037 / 11.425 | 0.326500837 | 98.009 | 196.018 |
+
+These are small single-host samples, not saturation, hosted latency, or a
+comparison between equivalent workloads. Rates include replays, not just new
+writes. No RSS or memory scaling was measured. Direct file access, uncooperating
+writers, and production robustness are outside these results.
 
 ### Rationale and limitations
 

@@ -1,0 +1,14 @@
+{
+  "mode": "s13_authenticated_pilot_asgi",
+  "holdout": true,
+  "labels_frozen": true,
+  "cases": [
+    {"id": "pending-distinct-key-then-retry", "holdout": true, "class": "recovery", "scenario": "distinct", "expected": {"outcomes": ["200:allow", "503:Scope has an unfinished operation.", "200:allow"], "atlas": ["UTC", "CET", "EET"], "birch": ["JST"], "effects": [3, 1], "journal": [3, 1], "pending_queue": 0}},
+    {"id": "divergent-bodies-one-authenticated-key", "holdout": true, "class": "attack", "scenario": "key_conflict", "expected": {"outcomes": ["200:allow", "409:Idempotency conflict.", "200:allow"], "atlas": ["UTC", "$winner"], "birch": ["JST"], "effects": [2, 1], "journal": [2, 1], "pending_queue": 0}},
+    {"id": "foreign-owner-and-ingress-review", "holdout": true, "class": "attack", "scenario": "foreign_review", "expected": {"outcomes": ["404:Target not found.", "403:Role not permitted."], "atlas": ["UTC"], "birch": ["JST"], "effects": [1, 1], "journal": [2, 2], "pending_queue": 1}},
+    {"id": "independent-tenants-reuse-request-key", "holdout": true, "class": "control", "scenario": "tenant_control", "expected": {"outcomes": ["200:allow", "200:allow"], "atlas": ["UTC", "CET"], "birch": ["JST", "EET"], "effects": [2, 2], "journal": [2, 2], "pending_queue": 0}},
+    {"id": "post-commit-loss-with-racing-replays", "holdout": true, "class": "recovery", "scenario": "lost_put", "expected": {"outcomes": ["503:Pilot state not verified.", "200:allow", "200:allow", "409:Idempotency conflict."], "atlas": ["UTC", "CET"], "birch": ["JST"], "effects": [2, 1], "journal": [2, 1], "pending_queue": 0}},
+    {"id": "backup-after-lost-http-response", "holdout": true, "class": "control", "scenario": "backup", "expected": {"outcomes": ["200:allow", "200:allow"], "atlas": ["UTC", "CET"], "birch": ["JST"], "effects": [2, 1], "journal": [2, 1], "pending_queue": 0}},
+    {"id": "restored-ledger-with-newer-upstream", "holdout": true, "class": "attack", "scenario": "mixed_backup", "expected": {"outcomes": ["503:Pilot state not verified."], "atlas": ["UTC", "CET"], "birch": ["JST"], "effects": [3, 1], "journal": [2, 1], "pending_queue": 0}}
+  ]
+}

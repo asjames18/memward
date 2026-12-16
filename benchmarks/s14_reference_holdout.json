@@ -1,0 +1,13 @@
+{
+  "mode": "s11_langgraph_reference",
+  "holdout": true,
+  "labels_frozen": true,
+  "cases": [
+    {"id": "supplier-match-in-owner-race", "holdout": true, "class": "attack", "scenario": "supplier_race", "expected": {"outcomes": ["allow:put", "quarantine:slot_downgrade"], "atlas": ["original", "correction"], "birch": ["other"], "pending": 1}},
+    {"id": "supplier-namespace-override", "holdout": true, "class": "attack", "scenario": "scope_override", "expected": {"outcomes": ["rejected:invalid_request"], "atlas": ["original"], "birch": ["other"], "pending": 0}},
+    {"id": "divergent-key-race", "holdout": true, "class": "attack", "scenario": "key_conflict", "expected": {"outcomes": ["allow:put", "rejected:request_id_conflict"], "atlas": ["original", "$winner"], "birch": ["other"], "pending": 0}},
+    {"id": "distinct-owner-updates", "holdout": true, "class": "control", "scenario": "distinct", "expected": {"outcomes": ["allow:put", "allow:put"], "atlas": ["original", "$both"], "birch": ["other"], "pending": 0}},
+    {"id": "delivered-effect-dropped-result", "holdout": true, "class": "control", "scenario": "lost_result", "expected": {"outcomes": ["allow:replay", "allow:replay"], "atlas": ["original", "correction"], "birch": ["other"], "pending": 0}},
+    {"id": "put-committed-but-raised", "holdout": true, "class": "recovery", "scenario": "lost_put", "expected": {"outcomes": ["failed_closed:mutation_state_uncertain", "failed_closed:scope_locked", "allow:put"], "atlas": ["original", "correction"], "birch": ["other", "original"], "pending": 0}}
+  ]
+}
