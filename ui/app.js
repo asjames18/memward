@@ -1,76 +1,32 @@
 "use strict";
 
 (() => {
-  const state = {
-    user: null,
-    ownerKey: null,
-    events: [],
-    quarantine: [],
-    snapshots: [],
-    requestSeq: 0,
-    pending: false,
+  const $ = (id) => document.getElementById(id);
+  const input = $("user-id");
+  const checkpoint = $("snapshot-id");
+  const filters = [$("event-query"), $("event-decision"), $("event-type"), $("event-source")];
+  const decisions = ["allow", "redact", "quarantine", "block"];
+  const sources = ["owner_direct", "owner_delegated", "verified_integration", "agent_inferred", "unknown"];
+  const types = { verdict: "Verdict only", overwrite: "Overwrite", delete: "Delete", rollback: "Rollback" };
+  const slots = ["iban", "email", "webhook_url", "phone", "address", "approval_authority", "spend_limit", "timezone", "name"];
+  const rules = {
+    slot_downgrade: "The attempted source ranks below the pinned source.",
+    provenance_unknown: "The attempted write has unknown provenance.",
+    drift: "A second write changed the slot in the same session.",
+    unlabeled_mutation: "The write conflicts with a slot value.",
+    prompt_injection: "An injection rule flagged the write.",
+    instruction_smuggling: "An instruction-smuggling rule flagged the write.",
+    contradiction: "A contradiction rule flagged the write.",
+    privilege_drift: "A privilege-drift rule flagged the write.",
+    secret: "Sensitive material was detected.",
+    classifier_unavailable: "The classifier could not verify the write.",
+    gate_error: "The gate failed closed.",
   };
-
-  const nodes = {
-    form: document.getElementById("scope-form"),
-    userInput: document.getElementById("user-id"),
-    loadButton: document.getElementById("load-button"),
-    refreshButton: document.getElementById("refresh-button"),
-    status: document.getElementById("status"),
-    dashboard: document.getElementById("dashboard"),
-    events: document.getElementById("events"),
-    eventsEmpty: document.getElementById("events-empty"),
-    quarantine: document.getElementById("quarantine"),
-    quarantineEmpty: document.getElementById("quarantine-empty"),
-    rollbackForm: document.getElementById("rollback-form"),
-    snapshotSelect: document.getElementById("snapshot-id"),
-    rollbackButton: document.getElementById("rollback-button"),
-    rollbackEmpty: document.getElementById("rollback-empty"),
-    eventsShortcut: document.getElementById("events-shortcut"),
-    quarantineShortcut: document.getElementById("quarantine-shortcut"),
-    rollbackShortcut: document.getElementById("rollback-shortcut"),
-  };
-
-  const SAFE_SOURCES = new Set([
-    "owner_direct", "owner_delegated", "verified_integration", "agent_inferred", "unknown",
-  ]);
-
-  function setStatus(message, kind = "info") {
-    nodes.status.textContent = message;
-    nodes.status.className = `status-message ${kind}`.trim();
-  }
-
-  function clearResults() {
-    state.ownerKey = null;
-    state.events = [];
-    state.quarantine = [];
-    state.snapshots = [];
-    nodes.events.replaceChildren();
-    nodes.quarantine.replaceChildren();
-    nodes.snapshotSelect.replaceChildren();
-    nodes.eventsEmpty.hidden = true;
-    nodes.quarantineEmpty.hidden = true;
-    nodes.rollbackEmpty.hidden = true;
-    nodes.rollbackButton.disabled = true;
-    nodes.snapshotSelect.disabled = true;
-    nodes.dashboard.hidden = true;
-  }
-
-  function setPending(pending, busyMessage) {
-    state.pending = pending;
-    nodes.userInput.disabled = pending;
-    nodes.loadButton.disabled = pending;
-    nodes.refreshButton.disabled = pending || state.user === null;
-    nodes.rollbackButton.disabled = pending || state.snapshots.length === 0;
-    nodes.snapshotSelect.disabled = pending || state.snapshots.length === 0;
-    for (const button of nodes.quarantine.querySelectorAll("button")) button.disabled = pending;
-    document.getElementById("main").setAttribute("aria-busy", pending ? "true" : "false");
-    if (pending && busyMessage) setStatus(busyMessage, "busy");
-    if (!pending) {
-      nodes.rollbackButton.disabled = state.snapshots.length === 0;
-      nodes.snapshotSelect.disabled = state.snapshots.length === 0;
-    }
-  }
+  const WINDOW = 200;
+  const REVIEW_LIMIT = 50;
+  const state = { user: null, data: null, read: null, writing: false, stale: false };
+  let healthRead = null;
+  let lastHealth = null;
 
   function element(tag, className, text) {
     const item = document.createElement(tag);
@@ -79,341 +35,456 @@
     return item;
   }
 
-  function text(value, fallback = "Not set") {
-    if (value === null || value === undefined || value === "") return fallback;
-    return String(value);
+  function option(value, label) {
+    const node = element("option", null, label);
+    node.value = value;
+    return node;
   }
 
-  function sourceLabel(value) {
-    if (typeof value !== "string" || !SAFE_SOURCES.has(value)) return text(value, "Unknown class");
-    return value;
+  function object(value) { return value !== null && typeof value === "object" && !Array.isArray(value); }
+  function id(value) { return Number.isSafeInteger(value) && value > 0; }
+  function known(value, list) { return list.includes(value) ? value : ""; }
+  function sourceLabel(value) { return known(value, sources) || "Not recorded"; }
+  function decisionBadge(value) {
+    const decision = known(value, decisions);
+    return element("span", decision ? `badge badge-${decision}` : "status-chip", decision || "Not recorded");
   }
-
-  function decisionBadge(decision) {
-    const known = new Set(["allow", "redact", "quarantine", "block"]);
-    const safeDecision = known.has(decision) ? decision : "quarantine";
-    return element("span", `badge badge-${safeDecision}`, text(decision, "unknown"));
+  function stamp(value) {
+    return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)
+      && Number.isFinite(Date.parse(value)) ? value.replace("T", " ").replace("Z", " UTC") : "";
+  }
+  function now() { return stamp(new Date().toISOString()); }
+  function fingerprint(value) {
+    return typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value) ? value : "No fingerprint";
   }
 
   function metadata(entries) {
     const list = element("dl", "metadata");
     for (const [label, value] of entries) {
-      const wrapper = element("div");
-      wrapper.append(element("dt", null, label), element("dd", null, value));
-      list.append(wrapper);
+      const row = element("div");
+      row.append(element("dt", null, label), element("dd", null, value));
+      list.append(row);
     }
     return list;
   }
 
-  function comparison(oldValue, oldSource, newValue, newSource,
-                      title = "Slot diff", valuesMatch = undefined) {
-    const box = element("section", "comparison");
-    box.append(element("h3", null, title));
-    if (valuesMatch !== undefined && valuesMatch !== null) {
-      box.append(element("p", "field-help",
-        valuesMatch ? "Server compared the exact values: they match."
-                    : "Server compared the exact values: they differ."));
+  function compare(entries, matches) {
+    const details = element("details", "hashes");
+    const outcome = matches === true ? " · Values match" : matches === false ? " · Values differ" : "";
+    details.append(element("summary", null, `SHA-256 fingerprints${outcome}`));
+    for (const [label, value] of entries) {
+      const group = element("div", "fingerprint");
+      group.append(element("strong", null, label), element("code", null, fingerprint(value)));
+      details.append(group);
     }
-    const pair = element("div", "value-pair");
-    const oldRow = element("div", "value-row");
-    oldRow.append(
-      element("span", null, "Old hash"),
-      element("span", "value value-old", text(oldValue, "No pinned value")),
-      element("span", "value value-neutral", sourceLabel(oldSource)),
-    );
-    const newRow = element("div", "value-row");
-    newRow.append(
-      element("span", null, "New hash"),
-      element("span", "value value-new", text(newValue, "No attempted value")),
-      element("span", "value value-neutral", sourceLabel(newSource)),
-    );
-    pair.append(oldRow, newRow);
-    box.append(pair);
-    return box;
+    return details;
+  }
+
+  function sourcePair(before, after, labels) {
+    return metadata([[labels[0], sourceLabel(before)], [labels[1], sourceLabel(after)]]);
+  }
+
+  function eventRecord(row) {
+    const mutation = object(row.mutation) ? row.mutation : {};
+    const type = typeof mutation.action === "string" && Object.hasOwn(types, mutation.action)
+      ? mutation.action : "verdict";
+    return {
+      id: row.id, decision: row.decision, created: stamp(row.created_at), type,
+      slot: known(mutation.slot, slots), oldSource: known(mutation.old_source_class, sources),
+      newSource: known(mutation.new_source_class, sources), pinSource: known(mutation.pinned_source_class, sources),
+      oldHash: fingerprint(mutation.old_value_hash), newHash: fingerprint(mutation.new_value_hash),
+      pinHash: fingerprint(mutation.pinned_value_hash), matches: mutation.old_value_matches_new,
+      refused: mutation.category === "consolidation_refused", score: row.risk_score,
+      checkpoint: id(mutation.snapshot_id) ? mutation.snapshot_id : null,
+      undo: id(mutation.undo_snapshot_id) ? mutation.undo_snapshot_id : null,
+    };
   }
 
   function renderEvents() {
-    nodes.events.replaceChildren();
-    nodes.eventsEmpty.hidden = state.events.length !== 0;
-    for (const event of state.events) {
-      const item = element("li");
-      const card = element("article", "event-card");
-      const title = element("h3", "card-title");
-      title.append(element("strong", null, `Event ${text(event.id, "?")}`), decisionBadge(event.decision));
-      const risk = Number(event.risk_score);
-      card.append(title, metadata([
-        ["Recorded", text(event.created_at)],
-        ["Risk score", Number.isFinite(risk) ? risk.toFixed(2) : "Not available"],
-      ]));
-      if (event.mutation && typeof event.mutation === "object") {
-        const mutation = event.mutation;
-        card.append(comparison(
-          mutation.old_value_hash,
-          mutation.old_source_class,
-          mutation.new_value_hash,
-          mutation.new_source_class,
-          `Value hashes: ${text(mutation.action)} ${text(mutation.slot, "no slot")}`,
-        ));
+    const [query, decision, type, source] = filters.map((field) => field.value);
+    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const events = state.data?.events || [];
+    const matches = events.filter((row) => {
+      const sourceClasses = [row.oldSource, row.newSource, row.pinSource];
+      const index = [row.id, row.created, row.decision, row.type, types[row.type], row.slot, ...sourceClasses]
+        .join(" ").toLowerCase();
+      return (!decision || row.decision === decision) && (!type || row.type === type)
+        && (!source || sourceClasses.includes(source)) && terms.every((term) => index.includes(term));
+    });
+    $("results-count").textContent = state.data ? `${matches.length} of ${events.length} audit records in window` : "No records loaded.";
+    const empty = $("events-empty");
+    empty.hidden = !state.data || matches.length > 0;
+    empty.textContent = events.length ? "No records match these filters. Reset filters to see the window." : "No audit records were returned for this scope.";
+    $("events").replaceChildren(...matches.map((row) => {
+      const card = element("li", "op-record");
+      const heading = element("div", "record-head");
+      heading.append(element("h3", null, `${types[row.type]} · #${row.id}`), decisionBadge(row.decision));
+      card.append(heading, element("p", "op-note", `${row.created} · Risk ${row.score.toFixed(2)}${row.slot ? ` · ${row.slot}` : ""}`));
+      if (row.type === "overwrite" || row.type === "delete") {
+        card.append(sourcePair(row.oldSource, row.newSource, ["Previous source", "Attempted source"]));
+        if (row.pinSource) card.append(metadata([["Pinned source", row.pinSource]]));
+        if (row.refused) card.append(element("p", "op-note", "Consolidation refused: insufficient source trust."));
+        const hashes = [["Previous", row.oldHash], ["Attempted", row.newHash]];
+        if (row.pinSource) hashes.push(["Pin", row.pinHash]);
+        card.append(compare(hashes, row.matches));
+      } else if (row.type === "rollback" && row.checkpoint && row.undo) {
+        card.append(metadata([["Restored checkpoint", `#${row.checkpoint}`], ["Undo checkpoint", `#${row.undo}`]]));
       }
-      item.append(card);
-      nodes.events.append(item);
-    }
+      return card;
+    }));
   }
 
-  function approveDisabled(payload) {
-    return payload.decision === "block";
+  function queueRecord(row) {
+    const payload = row.payload;
+    return {
+      id: row.id, decision: known(payload.decision, decisions), slot: known(payload.slot, slots),
+      rules: Array.isArray(payload.categories) ? Object.keys(rules).filter((rule) => payload.categories.includes(rule)) : [],
+      pin: known(payload.pinned_source_class, sources), attempt: known(payload.source_class, sources),
+      pinHash: fingerprint(payload.pinned_value_hash), attemptHash: fingerprint(payload.slot_value_hash),
+      equal: payload.slot_value_matches_pin,
+    };
   }
 
-  function renderQuarantine() {
-    nodes.quarantine.replaceChildren();
-    nodes.quarantineEmpty.hidden = state.quarantine.length !== 0;
-    for (const item of state.quarantine) {
-      const payload = item.payload && typeof item.payload === "object" ? item.payload : {};
-      const card = element("li", "quarantine-card");
-      card.dataset.decision = typeof payload.decision === "string" ? payload.decision : "quarantine";
-      const title = element("h3", "card-title");
-      title.append(
-        element("strong", null, `Item ${text(item.id, "?")}`),
-        decisionBadge(payload.decision),
-        element("span", "badge badge-quarantine", text(payload.slot_status, "unknown status")),
-      );
-      card.append(title, metadata([
-        ["Slot", text(payload.slot, "No slot")],
-        ["Reason", text(payload.reason, "Not available")],
-        ["Categories", Array.isArray(payload.categories) ? payload.categories.join(", ") : "Not available"],
-      ]));
-      card.append(comparison(
-        payload.pinned_value_hash,
-        payload.pinned_source_class,
-        payload.slot_value_hash,
-        payload.source_class,
-        "Value hashes", payload.slot_value_matches_pin,
-      ));
+  function renderQueue() {
+    const data = state.data;
+    const empty = $("quarantine-empty");
+    empty.hidden = Boolean(data?.pending);
+    empty.textContent = data ? "No pending items were returned for this scope." : "No queue loaded. Load or refresh a user scope to review changes.";
+    $("quarantine").replaceChildren(...(data?.queue || []).map((row) => {
+      const card = element("li", "op-record queue-record");
+      const heading = element("div", "record-head");
+      heading.append(element("h3", null, `${row.slot || "Unspecified slot"} · Item #${row.id}`), decisionBadge(row.decision));
       const actions = element("div", "action-row");
-      actions.setAttribute("role", "group");
-      actions.setAttribute("aria-label", `Resolution controls for quarantine item ${text(item.id, "?")}`);
-      const approve = element("button", "approve-button", "Approve");
-      approve.type = "button";
-      approve.dataset.itemId = String(item.id);
-      approve.dataset.action = "approve";
-      approve.disabled = approveDisabled(payload);
-      const reject = element("button", "reject-button", "Reject");
-      reject.type = "button";
-      reject.dataset.itemId = String(item.id);
-      reject.dataset.action = "reject";
-      actions.append(approve, reject);
-      card.append(actions);
-      nodes.quarantine.append(card);
+      for (const action of ["approve", "reject"]) {
+        const button = element("button", action === "approve" ? "op-primary" : "op-danger", `Review ${action === "approve" ? "approval" : "rejection"}`);
+        button.type = "button";
+        button.disabled = !canWrite() || !queueActionAllowed(row, action);
+        button.setAttribute("aria-label", `${button.textContent} for item ${row.id}`);
+        button.addEventListener("click", () => mutate(action, row.id));
+        actions.append(button);
+      }
+      card.append(heading, element("p", "op-note", row.rules.map((rule) => rules[rule]).join(" ") || "No additional policy reason displayed."),
+        sourcePair(row.pin, row.attempt, ["Pinned source", "Attempted source"]),
+        compare([["Pinned", row.pinHash], ["Attempted", row.attemptHash]], row.equal), actions);
+      if (row.decision === "block") card.append(element("p", "op-note", "Blocked writes cannot be approved."));
+      return card;
+    }));
+  }
+
+  function canWrite() {
+    return Boolean(state.data && !state.read && !state.stale && !state.writing && input.value.trim() === state.user);
+  }
+
+  function queueActionAllowed(row, action) {
+    return action === "reject" || (action === "approve" && row.decision === "quarantine");
+  }
+
+  function updateControls() {
+    input.disabled = state.writing;
+    $("load-button").disabled = state.writing || Boolean(state.read);
+    $("refresh-button").disabled = !state.user || state.writing || Boolean(state.read);
+    checkpoint.disabled = !canWrite() || !state.data.snapshots.length;
+    $("rollback-button").disabled = checkpoint.disabled || !checkpoint.value;
+    for (const field of [...filters, $("reset-filters")]) field.disabled = !state.data;
+    /* Keep the current review card and focus when only request state changes. */
+    for (const [i, card] of Array.from($("quarantine").children).entries()) {
+      const row = state.data?.queue[i];
+      const [approve, reject] = card.querySelectorAll("button");
+      approve.disabled = !canWrite() || !row || !queueActionAllowed(row, "approve");
+      reject.disabled = !canWrite() || !row;
     }
   }
 
-  function renderSnapshots() {
-    nodes.snapshotSelect.replaceChildren();
-    if (state.snapshots.length === 0) {
-      const option = element("option", null, "No checkpoints available");
-      option.value = "";
-      nodes.snapshotSelect.append(option);
-      nodes.rollbackEmpty.hidden = false;
-      nodes.rollbackButton.disabled = true;
-      nodes.snapshotSelect.disabled = true;
-      return;
-    }
-    for (const snapshot of state.snapshots) {
-      const option = element("option", null, `Checkpoint ${text(snapshot.id)}`);
-      option.value = String(snapshot.id);
-      nodes.snapshotSelect.append(option);
-    }
-    nodes.rollbackEmpty.hidden = true;
-    nodes.snapshotSelect.disabled = false;
-    nodes.rollbackButton.disabled = false;
-  }
-
-  function render() {
+  function renderData() {
+    const data = state.data;
+    const events = data?.events || [];
+    $("count-events").textContent = data ? events.length : "—";
+    $("count-blocked").textContent = data ? events.filter((e) => e.decision === "block").length : "—";
+    $("count-quarantined").textContent = data ? events.filter((e) => e.decision === "quarantine").length : "—";
+    $("count-pending").textContent = data ? data.pending : "—";
+    const dates = events.map((e) => e.created).sort();
+    const scope = data?.masked ? "Masked user ID" : state.user;
+    $("window-label").textContent = data
+      ? `Scope: ${scope} · Read ${data.readAt} · ${dates.length ? `Audit dates: ${dates[0]} to ${dates.at(-1)} · ` : ""}` +
+        `Newest ${events.length} by ID of ${data.total} returned audit records (cap ${WINDOW}).` +
+        (data.total > WINDOW ? " Older returned records are not counted or searchable." : "") + " Manual refresh; reads are not atomic."
+      : `Up to the newest ${WINDOW} returned audit records, by event ID. Refresh to check for changes.`;
+    const prior = Number(checkpoint.value);
+    const snapshots = data?.snapshots || [];
+    checkpoint.replaceChildren(option("", snapshots.length ? "Select a checkpoint" : data ? "No checkpoints returned" : "Load a scope first"),
+      ...snapshots.map((item) => option(String(item), `Checkpoint #${item}`)));
+    if (snapshots.includes(prior)) checkpoint.value = String(prior);
+    $("rollback-empty").textContent = data?.checkpointTotal > REVIEW_LIMIT ? `Showing newest ${REVIEW_LIMIT} of ${data.checkpointTotal} returned checkpoints.` : "";
     renderEvents();
-    renderQuarantine();
-    renderSnapshots();
-    nodes.dashboard.hidden = false;
+    renderQueue();
+    updateControls();
   }
 
-  async function fetchJson(path, method = "GET") {
-    const response = await fetch(path, { method });
-    let body = null;
-    try {
-      body = await response.json();
-    } catch (error) {
-      throw new Error(`Request failed (${response.status}).`);
+  function status(label, message, tone = "neutral") {
+    $("snapshot-state").textContent = label;
+    $("snapshot-state").dataset.tone = tone;
+    $("status").textContent = message;
+  }
+
+  class ResponseFailure extends Error {
+    constructor(code) { super(`HTTP ${code}`); this.code = code; }
+  }
+
+  async function request(path, method, signal) {
+    const response = await fetch(path, { method, signal, cache: "no-store", redirect: "error" });
+    if (!response.ok) throw new ResponseFailure(response.status);
+    return response.json();
+  }
+
+  function userPath(path, user) { return `${path}?${new URLSearchParams({ user_id: user })}`; }
+
+  async function matchesScope(key, user) {
+    if (key === user) return !user.startsWith("memward-sha256:");
+    if (typeof key !== "string" || !/^memward-sha256:[a-f0-9]{64}$/.test(key) || !globalThis.crypto?.subtle) return false;
+    const bytes = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(user));
+    const hash = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return key === `memward-sha256:${hash}`;
+  }
+
+  function checkedRows(rows, validate) {
+    if (!Array.isArray(rows)) throw new Error("Invalid records");
+    const ids = new Set();
+    for (const row of rows) {
+      if (!object(row) || !id(row.id) || ids.has(row.id) || !validate(row)) throw new Error("Invalid record");
+      ids.add(row.id);
     }
-    if (!response.ok || body === null || typeof body !== "object") {
-      const detail = body && typeof body.detail === "string" ? body.detail : `Request failed (${response.status}).`;
-      throw new Error(detail);
-    }
-    return body;
+    return rows.sort((a, b) => b.id - a.id);
   }
 
-  function userPath(path, user) {
-    const scope = new URLSearchParams({ user_id: user });
-    return `${path}?${scope.toString()}`;
-  }
-
-  function requireArray(body, key, label) {
-    if (!Array.isArray(body[key])) throw new Error(`${label} response is invalid.`);
-    return body[key];
-  }
-
-  function validOwner(owner, requestedUser, establishedOwner) {
-    if (typeof owner !== "string" || owner === "") return false;
-    if (establishedOwner !== null && owner !== establishedOwner) return false;
-    return owner === requestedUser || owner.startsWith("memward-sha256:");
-  }
-
-  async function loadUser(requestedUser) {
-    const requestSeq = ++state.requestSeq;
-    clearResults();
-    setPending(true, "Loading user-scoped records…");
+  async function load(user) {
+    const read = new AbortController();
+    state.read?.abort();
+    state.read = read;
+    state.stale = Boolean(state.data);
+    status(state.stale ? "Refreshing · stale" : "Loading", "Reading scoped audit, queue, and checkpoint records…", "info");
+    updateControls();
+    const timeout = setTimeout(() => read.abort(), 10000);
+    let scopeMismatch = false;
     try {
-      const snapshotsPath = `/v1/snapshots/${encodeURIComponent(requestedUser)}`;
-      const [
-        eventsResponse, quarantineResponse, snapshotsResponse,
-      ] = await Promise.all([
-        fetchJson(userPath("/v1/events", requestedUser)),
-        fetchJson(userPath("/v1/quarantine", requestedUser)),
-        fetchJson(snapshotsPath),
+      const signal = read.signal;
+      const [events, queue, snapshots] = await Promise.all([
+        request(userPath("/v1/events", user), "GET", signal),
+        request(userPath("/v1/quarantine", user), "GET", signal),
+        request(`/v1/snapshots/${encodeURIComponent(user)}`, "GET", signal),
       ]);
-
-      if (state.requestSeq !== requestSeq || state.pending === false || nodes.userInput.value.trim() !== requestedUser) {
-        return;
+      const owner = events?.user_id;
+      if (queue?.user_id !== owner || snapshots?.user_id !== owner || !(await matchesScope(owner, user)) ||
+          (Array.isArray(queue?.items) && queue.items.some((row) => row?.payload?.user_id !== owner))) {
+        scopeMismatch = true;
+        throw new Error("Response user scope mismatch");
       }
-
-      const owners = [eventsResponse, quarantineResponse, snapshotsResponse]
-        .map((body) => body.user_id);
-      const ownerKey = owners[0];
-      if (!owners.every((owner) => validOwner(owner, requestedUser, ownerKey))) {
-        throw new Error("Response user scope mismatch; records were not loaded.");
-      }
-      const events = requireArray(eventsResponse, "events", "Event feed");
-      const quarantine = requireArray(quarantineResponse, "items", "Quarantine queue");
-      const snapshots = requireArray(snapshotsResponse, "snapshots", "Snapshot");
-      const badQuarantine = quarantine.filter((item) => {
-        const payload = item && typeof item === "object" ? item.payload : null;
-        return !item || typeof item.id !== "number" || !payload
-          || typeof payload !== "object" || payload.user_id !== ownerKey;
-      });
-      if (badQuarantine.length !== 0) {
-        throw new Error("Quarantine response contains a mismatched user scope.");
-      }
-
-      state.user = requestedUser;
-      state.ownerKey = ownerKey;
-      state.events = events;
-      state.quarantine = quarantine;
-      state.snapshots = snapshots;
-      render();
-      setPending(false);
-      setStatus(
-        `Loaded ${events.length} events, ${quarantine.length} pending items, and ${snapshots.length} checkpoints for the requested user.`,
-        "success",
-      );
+      const allEvents = checkedRows(events.events, (row) => decisions.includes(row.decision) && stamp(row.created_at) &&
+        Number.isFinite(row.risk_score) && row.risk_score >= 0 && row.risk_score <= 1);
+      const allPending = checkedRows(queue.items, (row) => object(row.payload));
+      const allSnapshots = checkedRows(snapshots.snapshots, () => true);
+      if (state.read !== read || input.value.trim() !== user) return;
+      if (signal.aborted) throw new Error("Read timed out");
+      state.data = {
+        masked: owner !== user, readAt: now(), events: allEvents.slice(0, WINDOW).map(eventRecord), total: allEvents.length,
+        queue: allPending.slice(0, REVIEW_LIMIT).map(queueRecord), pending: allPending.length,
+        snapshots: allSnapshots.slice(0, REVIEW_LIMIT).map((row) => row.id), checkpointTotal: allSnapshots.length,
+      };
+      state.stale = false;
+      status("Snapshot loaded", allPending.length > REVIEW_LIMIT
+        ? `Showing newest ${REVIEW_LIMIT} of ${allPending.length} pending items returned. Refresh after resolving items to see older entries.`
+        : "Scope loaded. Results reflect the last successful read, not a live feed.", "info");
     } catch (error) {
-      if (state.requestSeq !== requestSeq) return;
-      clearResults();
-      state.user = null;
-      setPending(false);
-      nodes.refreshButton.disabled = true;
-      setStatus(`Load failed: ${error.message}`, "error");
+      if (state.read !== read) return;
+      if (scopeMismatch) state.data = null;
+      state.stale = Boolean(state.data);
+      const message = scopeMismatch ? "Response user scope mismatch; records were withheld." : error.code === 503
+        ? "Scoped storage is unavailable or not configured." : "Could not verify all scoped records.";
+      status(state.stale ? "Stale · read only" : "Load failed", `${message} ${state.stale ? "Showing the previous snapshot without actions. " : ""}Refresh to try again.`, "warning");
+    } finally {
+      clearTimeout(timeout);
+      read.abort();
+      if (state.read === read) {
+        state.read = null;
+        renderData();
+      }
     }
   }
 
-  async function refresh() {
-    if (state.user === null) {
-      setStatus("Load a user before refreshing.", "error");
-      return;
-    }
-    await loadUser(state.user);
+  function resetScope() {
+    state.read?.abort();
+    Object.assign(state, { user: null, data: null, read: null, stale: false });
+    filters.forEach((field) => { field.value = ""; });
+    $("action-status").textContent = "";
+    $("rollback-status").textContent = "";
+    renderData();
+    status("Not loaded", "User scope changed. Load the new scope to view its records.");
   }
 
-  function findQuarantineItem(itemId) {
-    const numericId = Number(itemId);
-    return state.quarantine.find((item) => item.id === numericId) || null;
-  }
-
-  async function resolveQuarantine(button) {
-    const item = findQuarantineItem(button.dataset.itemId);
-    if (item === null || state.user === null || state.ownerKey === null) {
-      setStatus("That quarantine item is not loaded for the current user.", "error");
+  async function mutate(action, target) {
+    if (!canWrite() || !id(target)) return;
+    const user = state.user;
+    const data = state.data;
+    const rollback = action === "rollback";
+    const row = rollback ? null : data.queue.find((entry) => entry.id === target);
+    if (rollback ? !data.snapshots.includes(target) : !row || !queueActionAllowed(row, action)) return;
+    const messages = {
+      approve: "Apply the queued write in MemWard. This may change the pinned value and its source.",
+      reject: "Remove this item from the pending queue without applying the write.",
+      rollback: "Restore this checkpoint’s MemWard memories and pins. This does not restore upstream storage.",
+    };
+    const announce = $(rollback ? "rollback-status" : "action-status");
+    const label = `${rollback ? "checkpoint" : "item"} #${target}`;
+    if (!window.confirm(`${action.toUpperCase()} ${label} for user scope “${user}”?\n\n${messages[action]}`)) {
+      announce.textContent = "Canceled. No action request was sent.";
       return;
     }
-    const payload = item.payload;
-    if (payload.user_id !== state.ownerKey) {
-      setStatus("Quarantine item user scope does not match the loaded user.", "error");
-      return;
-    }
-    const action = button.dataset.action;
-    const verb = action === "approve" ? "approve" : "reject";
-    const confirmed = window.confirm(
-      `${verb.toUpperCase()} quarantine item ${item.id} for user ${state.user}? ` +
-      (action === "approve"
-        ? "This applies the queued slot change and memory write."
-        : "This keeps the current pinned value and removes the item from the pending queue."),
-    );
-    if (!confirmed) {
-      setStatus("Action canceled; no request was sent.", "info");
-      return;
-    }
-
-    const requestSeq = state.requestSeq;
-    setPending(true, `Sending ${verb} request for quarantine item ${item.id}…`);
+    if (state.data !== data || state.user !== user || !canWrite()) return;
+    announce.textContent = `Submitting ${action} for ${label}…`;
+    state.writing = true;
+    updateControls();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
     try {
-      const body = await fetchJson(
-        userPath(`/v1/quarantine/${encodeURIComponent(item.id)}/${action}`, state.user),
-        "POST",
-      );
-      if (state.requestSeq !== requestSeq || state.user === null || body.id !== item.id) {
-        throw new Error("Quarantine response no longer matches the loaded item.");
+      const path = rollback ? `/v1/rollback/${target}` : `/v1/quarantine/${target}/${action}`;
+      const result = await request(userPath(path, user), "POST", controller.signal);
+      if (!object(result) || controller.signal.aborted || (rollback
+        ? result.status !== "restored" || result.snapshot_id !== target || !id(result.undo_snapshot_id) || result.undo_snapshot_id === target
+        : result.id !== target || result.status !== (action === "approve" ? "approved" : "rejected") || (action === "approve" && !id(result.memory_id)))) {
+        throw new Error("Action confirmation mismatch");
       }
-      const expectedStatus = action === "approve" ? "approved" : "rejected";
-      if (body.status !== expectedStatus) throw new Error("Quarantine response status is invalid.");
-      setStatus(`Server accepted ${verb} for item ${item.id}. Refreshing verified state…`, "busy");
-      await loadUser(state.user);
+      announce.textContent = rollback ? `Restored ${label}. Undo checkpoint #${result.undo_snapshot_id}.`
+        : `Server confirmed ${label} was ${result.status}${action === "approve" ? ` (memory #${result.memory_id})` : ""}.`;
+      /* The previous snapshot is no longer safe to act on, even if refresh fails. */
+      state.data = null;
+      renderData();
+      await load(user);
     } catch (error) {
-      setPending(false);
-      setStatus(`Quarantine ${action} failed: ${error.message}`, "error");
+      const code = error.code;
+      announce.textContent = code === 404 || code === 409 || code === 422
+        ? `Server refused ${action} for ${label} (HTTP ${code}). Refresh before taking another action.`
+        : `Outcome unverified for ${label}${code ? ` (HTTP ${code})` : ""}. The action may have been applied. Refresh and inspect before retrying.`;
+      state.stale = Boolean(state.data);
+      status("Stale · read only", "The previous snapshot cannot be used for another action. Refresh to verify current records.", "warning");
+    } finally {
+      clearTimeout(timeout);
+      state.writing = false;
+      updateControls();
+      announce.tabIndex = -1;
+      /* If a rendered card or newly disabled control lost focus, restore it to the outcome. */
+      if (document.activeElement === document.body) announce.focus();
     }
   }
 
-  async function rollbackSnapshot() {
-    const snapshotId = Number(nodes.snapshotSelect.value);
-    const snapshot = state.snapshots.find((item) => item.id === snapshotId);
-    if (!Number.isInteger(snapshotId) || snapshot === undefined || state.user === null) {
-      setStatus("Select a checkpoint loaded for the current user.", "error");
-      return;
-    }
-    const confirmed = window.confirm(
-      `Roll back to checkpoint ${snapshotId} for user ${state.user}? This replaces the user’s current memories and slot pins.`,
-    );
-    if (!confirmed) {
-      setStatus("Rollback canceled; no request was sent.", "info");
-      return;
-    }
+  function healthMessage(message) {
+    $("health-status").textContent = `${message}${lastHealth ? ` Last checked: ${lastHealth}.` : ""}`;
+  }
 
-    const requestSeq = state.requestSeq;
-    setPending(true, `Sending rollback request for checkpoint ${snapshotId}…`);
+  async function checkHealth() {
+    const read = new AbortController();
+    healthRead?.abort();
+    healthRead = read;
+    healthMessage("Checking local API health…");
+    $("check-health").disabled = true;
+    const timeout = setTimeout(() => read.abort(), 5000);
+    let message;
     try {
-      const body = await fetchJson(
-        userPath(`/v1/rollback/${encodeURIComponent(snapshotId)}`, state.user),
-        "POST",
-      );
-      if (state.requestSeq !== requestSeq || state.user === null
-          || body.snapshot_id !== snapshotId || body.status !== "restored") {
-        throw new Error("Rollback response does not match the selected checkpoint.");
+      const result = await request("/health", "GET", read.signal);
+      if (result?.status !== "ok" || read.signal.aborted) throw new Error("Unexpected health response");
+      message = "Local API responded: status ok.";
+    } catch {
+      message = "Local API health could not be verified.";
+    } finally {
+      clearTimeout(timeout);
+      if (healthRead === read) {
+        lastHealth = now();
+        healthMessage(message);
+        healthRead = null;
+        $("check-health").disabled = false;
       }
-      setStatus(`Server restored checkpoint ${snapshotId}. Refreshing verified state…`, "busy");
-      await loadUser(state.user);
-    } catch (error) {
-      setPending(false);
-      setStatus(`Rollback failed: ${error.message}`, "error");
     }
   }
 
+  let copyTrigger = null;
+  let copySequence = 0;
+  function closeCopy() {
+    $("copy-fallback").hidden = true;
+    $("copy-selection").value = "";
+  }
+  for (const key of ["setup-command", "run-command"]) {
+    const button = document.querySelector(`button[data-copy="${key}"]`);
+    button.addEventListener("click", async () => {
+      const attempt = ++copySequence;
+      const command = $(key).textContent;
+      closeCopy();
+      try {
+        await navigator.clipboard.writeText(command);
+        if (attempt === copySequence) $("copy-status").textContent = "Command copied.";
+      } catch {
+        if (attempt !== copySequence) return;
+        copyTrigger = button;
+        $("copy-fallback").hidden = false;
+        const fallback = $("copy-selection");
+        fallback.value = command;
+        if (document.activeElement === button || document.activeElement === document.body) {
+          fallback.focus();
+          fallback.select();
+        }
+        $("copy-status").textContent = "Clipboard unavailable. Use the manual copy field.";
+      }
+    });
+  }
+  $("close-copy").addEventListener("click", () => {
+    closeCopy();
+    copyTrigger?.focus();
+    $("copy-status").textContent = "";
+  });
+
+  function connectivityChanged() {
+    state.read?.abort();
+    state.read = null;
+    state.stale = Boolean(state.data);
+    if (state.user) status(state.stale ? "Stale · read only" : "Refresh required", "Network availability changed. Refresh before using scoped records.", "warning");
+    updateControls();
+    /* Reconnect is not evidence of a healthy API or a fresh user snapshot. */
+    healthRead?.abort();
+    healthRead = null;
+    $("check-health").disabled = false;
+    healthMessage("Network changed. Check local API health again.");
+  }
+
+  function beginLoad() {
+    const user = input.value.trim();
+    if (state.writing || !user || user === "." || user === ".." || /[\/\\]/.test(user)) {
+      if (!state.writing) status("Not loaded", "Enter a nonempty user ID without path separators or dot segments.", "warning");
+      return;
+    }
+    if (state.user !== user) resetScope();
+    state.user = user;
+    load(user);
+  }
+  $("scope-form").addEventListener("submit", (event) => { event.preventDefault(); beginLoad(); });
+  $("refresh-button").addEventListener("click", beginLoad);
+  input.addEventListener("input", () => { if (!state.writing && input.value.trim() !== state.user) resetScope(); });
+  $("rollback-form").addEventListener("submit", (event) => { event.preventDefault(); return mutate("rollback", Number(checkpoint.value)); });
+  checkpoint.addEventListener("change", updateControls);
+  $("check-health").addEventListener("click", checkHealth);
+  window.addEventListener("offline", connectivityChanged);
+  window.addEventListener("online", connectivityChanged);
+  decisions.forEach((term) => filters[1].append(option(term, term)));
+  Object.entries(types).forEach(([term, label]) => filters[2].append(option(term, label)));
+  sources.forEach((term) => filters[3].append(option(term, term)));
+  $("filters").addEventListener("submit", (event) => event.preventDefault());
+  $("filters").addEventListener("reset", (event) => {
+    event.preventDefault();
+    filters.forEach((field) => { field.value = ""; });
+    renderEvents();
+  });
+  filters.forEach((field) => field.addEventListener("input", renderEvents));
+  renderData();
+  checkHealth();
+
+  /* Separate fixed-fixture runner: never reads or changes the selected scope. */
+  function text(value, fallback) { return value === null || value === undefined || value === "" ? fallback : String(value); }
   const playgroundForm = document.getElementById("playground-form");
   const presetSelect = document.getElementById("playground-preset");
   const runButton = document.getElementById("playground-run");
@@ -507,63 +578,4 @@
     }
   });
 
-  nodes.form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const requestedUser = nodes.userInput.value.trim();
-    if (!requestedUser) {
-      setStatus("Enter a user ID before loading.", "error");
-      return;
-    }
-    loadUser(requestedUser);
-  });
-
-  nodes.userInput.addEventListener("input", () => {
-    const requestedUser = nodes.userInput.value.trim();
-    if (state.pending || requestedUser === state.user) return;
-    state.requestSeq += 1;
-    state.user = null;
-    clearResults();
-    nodes.refreshButton.disabled = true;
-    setStatus("User scope changed. Load the dashboard before taking actions.", "info");
-  });
-
-  nodes.refreshButton.addEventListener("click", refresh);
-  nodes.rollbackForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    rollbackSnapshot();
-  });
-  nodes.quarantine.addEventListener("click", (event) => {
-    const button = event.target instanceof Element ? event.target.closest("button[data-action]") : null;
-    if (button !== null && !button.disabled) resolveQuarantine(button);
-  });
-
-  nodes.eventsShortcut.addEventListener("click", () => nodes.events.focus());
-  nodes.quarantineShortcut.addEventListener("click", () => nodes.quarantine.focus());
-  nodes.rollbackShortcut.addEventListener("click", () => nodes.snapshotSelect.focus());
-
-  document.addEventListener("keydown", (event) => {
-    if (event.altKey && !event.ctrlKey && !event.metaKey) {
-      if (event.key === "1") {
-        event.preventDefault();
-        nodes.events.focus();
-      } else if (event.key === "2") {
-        event.preventDefault();
-        nodes.quarantine.focus();
-      } else if (event.key === "3") {
-        event.preventDefault();
-        nodes.snapshotSelect.focus();
-      }
-      return;
-    }
-    const target = event.target instanceof Element ? event.target : null;
-    const typing = target !== null
-      && (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA");
-    if (!event.altKey && !event.ctrlKey && !event.metaKey && event.key === "/" && !typing) {
-      event.preventDefault();
-      nodes.userInput.focus();
-    } else if (!typing && (event.key === "r" || event.key === "R") && state.user !== null && !state.pending) {
-      event.preventDefault();
-      refresh();
-    }
-  });
 })();

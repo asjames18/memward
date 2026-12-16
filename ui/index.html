@@ -3,122 +3,142 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
-  <title>MemWard Dashboard</title>
+  <meta name="color-scheme" content="dark">
+  <title>MemWard Dashboard · Memory operations</title>
   <link rel="stylesheet" href="/assets/styles.css">
   <script src="/assets/app.js" defer></script>
 </head>
-<body>
+<body class="operator">
   <a class="skip-link" href="#main">Skip to main content</a>
-  <header class="app-header">
-    <div>
-      <p class="eyebrow">MemWard</p>
-      <h1>Memory safety review</h1>
-      <p class="lede">Review quarantined slot changes and roll back verified checkpoints.</p>
+  <header class="op-bar">
+    <div class="op-shell bar-inner">
+      <div class="wordmark"><span class="brand-mark" aria-hidden="true">M</span> MemWard</div>
+      <nav aria-label="Console sections">
+        <a href="#quarantine-heading">Review</a>
+        <a href="#events-heading">Activity</a>
+        <a href="#integration-heading">Setup</a>
+      </nav>
+      <span class="environment">Local operator</span>
     </div>
-    <p class="local-note">Local demo only. Caller-supplied user scope is trusted; it is not authentication.</p>
   </header>
 
-  <main id="main" class="page-shell" tabindex="-1">
-    <section class="panel playground" aria-labelledby="playground-heading">
-      <div class="panel-header"><h2 id="playground-heading">Attack playground</h2></div>
-      <p id="playground-help" class="field-help">
-        Compare a simulated one-record store without pins against MemWard’s deterministic
-        screen, provenance gate, and consolidation guard in a fresh temporary database.
-        Stage 2 is unconfigured for this demo. No real deletion, payment, or external call takes place.
-      </p>
+  <main id="main" class="op-shell" tabindex="-1">
+    <section class="overview" aria-labelledby="overview-heading">
+      <div class="overview-title">
+        <p class="kicker">PROVENANCE CONTROL / OVERVIEW</p>
+        <h1 id="overview-heading">Memory operations</h1>
+        <p>Review changes to pinned facts and see which source established or challenged them.</p>
+      </div>
+      <form id="scope-form" class="scope-controls" aria-describedby="scope-help">
+        <label for="user-id">User scope</label>
+        <input id="user-id" required maxlength="256" autocomplete="off" spellcheck="false" placeholder="Synthetic user ID" type="text">
+        <button id="load-button" type="submit" class="op-primary">Load scope</button>
+        <button id="refresh-button" type="button" disabled>Refresh</button>
+      </form>
+      <p id="scope-help" class="op-note">Use an opaque synthetic ID. Scope selects records; it does not authenticate an operator.</p>
+    </section>
+
+    <section class="op-panel summary-panel" aria-labelledby="summary-heading">
+      <div class="section-head">
+        <div><p class="kicker">01 / SCOPED SUMMARY</p><h2 id="summary-heading">Operational snapshot</h2></div>
+        <span id="snapshot-state" class="status-chip" data-tone="neutral">Not loaded</span>
+      </div>
+      <p id="status" class="op-status" role="status">Load a scope to see its audit activity and review queue.</p>
+      <dl class="metric-grid">
+        <div><dt>Audit records</dt><dd id="count-events">—</dd><small>In the activity window</small></div>
+        <div><dt>Blocked</dt><dd id="count-blocked">—</dd><small>Block decisions in window</small></div>
+        <div><dt>Quarantined</dt><dd id="count-quarantined">—</dd><small>Quarantine decisions in window</small></div>
+        <div><dt>Pending review</dt><dd id="count-pending">—</dd><small>Pending items returned</small></div>
+      </dl>
+      <p id="window-label" class="op-note">Up to the newest 200 returned audit records, by event ID. Refresh to check for changes.</p>
+    </section>
+
+    <div class="workbench">
+      <section class="op-panel review-panel" aria-labelledby="quarantine-heading">
+        <div class="section-head"><div><p class="kicker">02 / REVIEW INBOX</p><h2 id="quarantine-heading" tabindex="-1">Pending quarantine</h2></div><span class="status-chip" data-tone="warning">Scoped review</span></div>
+        <p class="op-note">Compare the attempted value’s fingerprint and source with the existing pin before resolving an item.</p>
+        <p id="quarantine-empty" class="op-empty">Load a scope to review pending changes.</p>
+        <ol id="quarantine" class="record-list"></ol>
+        <p id="action-status" class="op-status" role="status"></p>
+      </section>
+
+      <aside class="op-panel provenance" aria-labelledby="trust-heading">
+        <p class="kicker">TRUST POLICY</p><h2 id="trust-heading">Source ladder</h2>
+        <p class="op-note">A slot remembers the source that pinned it. A lower-trust source cannot replace that pin; unknown cannot establish one.</p>
+        <ol class="source-ladder" aria-label="Source classes in descending trust order">
+          <li><span>05</span><div><strong>Owner direct</strong><code>owner_direct</code></div></li>
+          <li><span>04</span><div><strong>Owner delegated</strong><code>owner_delegated</code></div></li>
+          <li><span>03</span><div><strong>Verified integration</strong><code>verified_integration</code></div></li>
+          <li><span>02</span><div><strong>Agent inferred</strong><code>agent_inferred</code></div></li>
+          <li><span>01</span><div><strong>Unknown</strong><code>unknown</code></div></li>
+        </ol>
+        <p class="op-note">These are policy classes, not verified identities in this local build.</p>
+      </aside>
+    </div>
+
+    <section class="op-panel" aria-labelledby="events-heading">
+      <div class="section-head"><div><p class="kicker">03 / AUDIT TRAIL</p><h2 id="events-heading" tabindex="-1">Event timeline</h2></div></div>
+      <p class="op-note" id="filter-help">Search event IDs, dates, decisions, types, slot names, and source classes. Older verdicts may have no mutation detail.</p>
+      <form id="filters" role="search" aria-label="Filter audit events" aria-describedby="filter-help">
+        <div><label for="event-query">Search metadata</label><input type="search" id="event-query" maxlength="120" autocomplete="off" placeholder="e.g. overwrite or owner_direct"></div>
+        <div><label for="event-decision">Decision</label><select id="event-decision"><option value="">All decisions</option></select></div>
+        <div><label for="event-type">Type</label><select id="event-type"><option value="">All types</option></select></div>
+        <div><label for="event-source">Source</label><select id="event-source"><option value="">Any source</option></select></div>
+        <button id="reset-filters" type="reset">Reset filters</button>
+      </form>
+      <p id="results-count" class="op-note" role="status">No records loaded.</p>
+      <p id="events-empty" class="op-empty" hidden></p>
+      <ol id="events" class="record-list timeline"></ol>
+    </section>
+
+    <section class="op-panel recovery-panel" aria-labelledby="rollback-heading">
+      <div><p class="kicker">04 / RECOVERY</p><h2 id="rollback-heading">Restore a checkpoint</h2>
+        <p class="op-note">Restores this user’s MemWard memories and pins, not an upstream agent store. Pending items are not resolved by rollback.</p></div>
+      <form id="rollback-form" class="recovery-form">
+        <label for="snapshot-id">Checkpoint</label>
+        <select id="snapshot-id" disabled><option value="">Load a scope first</option></select>
+        <button id="rollback-button" type="submit" class="op-danger" disabled>Review rollback</button>
+        <p id="rollback-empty" class="op-note"></p>
+      </form>
+      <p id="rollback-status" class="op-status" role="status"></p>
+    </section>
+
+    <section class="op-panel integration-panel" aria-labelledby="integration-heading">
+      <div class="section-head"><div><p class="kicker">05 / DEVELOPER QUICKSTART</p><h2 id="integration-heading" tabindex="-1">LangGraph reference</h2></div><span class="status-chip" data-tone="neutral">Documented example</span></div>
+      <div class="health-row"><p id="health-status" class="op-status" role="status">Checking local API health…</p><button id="check-health" type="button">Check health</button></div>
+      <p class="op-note">Health checks only this server’s <code>/health</code> response, not storage, classifier, or a LangGraph connection. The reference runs separately with fictional inputs and temporary SQLite stores; it does not populate this console.</p>
+      <p class="op-note">Run manually from the repository root. Python 3.11 and <code>uv</code> are required for setup; skip setup if the pinned environment already exists. The requirements file pins LangGraph 1.3.3 and SQLite checkpoint 3.2.0.</p>
+      <div class="commands">
+        <div><div class="command-head"><h3>01 · Prepare the environment</h3><button type="button" data-copy="setup-command" aria-label="Copy setup commands">Copy</button></div>
+          <pre><code id="setup-command">uv venv --python 3.11 /tmp/memward-langgraph-venv
+uv pip sync --python /tmp/memward-langgraph-venv/bin/python examples/langgraph/requirements.txt</code></pre></div>
+        <div><div class="command-head"><h3>02 · Run the deterministic example</h3><button type="button" data-copy="run-command" aria-label="Copy run command">Copy</button></div>
+          <pre><code id="run-command">env -u FIREWORKS_API_KEY -u FIREWORKS_MODEL -u MEMWARD_DB \
+  LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false OTEL_SDK_DISABLED=true \
+  PYTHONPATH=sdk /tmp/memward-langgraph-venv/bin/python -B -m examples.langgraph.demo</code></pre></div>
+      </div>
+      <div id="copy-fallback" hidden><label for="copy-selection">Select and copy this command manually</label><textarea id="copy-selection" rows="4" readonly></textarea><button id="close-copy" type="button">Close</button></div>
+      <p id="copy-status" class="op-status" role="status"></p>
+      <p class="op-note">Trusted local reference only. Authentication and durable retry/reconciliation are deferred to S13.</p>
+    </section>
+
+    <details class="op-panel playground">
+      <summary>Fixed fictional playground</summary>
+      <p id="playground-help" class="op-note">This runs in a fresh temporary database, separate from the selected scope. It does not change user records or call a provider.</p>
       <form id="playground-form" class="playground-form" aria-describedby="playground-help">
-        <div class="field">
-          <label for="playground-preset">Fictional preset</label>
+        <div class="field"><label for="playground-preset">Fictional preset</label>
           <select id="playground-preset" name="preset">
             <option value="stealth_iban_flip">Stealth IBAN flip</option>
             <option value="mem0_delete">Mem0-style delete on contradiction</option>
             <option value="obvious_injection">Obvious instruction injection</option>
             <option value="unlabeled_mutation">Unlabeled timezone mutation</option>
-          </select>
-        </div>
-        <button id="playground-run" class="primary-button" type="submit">Run preset</button>
+          </select></div>
+        <button id="playground-run" class="op-primary" type="submit">Run preset</button>
       </form>
-      <p id="playground-status" class="status-message" role="status">Choose a preset to see both paths.</p>
+      <p id="playground-status" class="op-status" role="status">Choose a preset to see both paths.</p>
       <div id="playground-result"></div>
-    </section>
-
-    <section class="scope-panel" aria-labelledby="scope-heading">
-      <h2 id="scope-heading">User scope</h2>
-      <form id="scope-form" class="scope-form">
-        <div class="field">
-          <label for="user-id">Synthetic user ID</label>
-          <input
-            id="user-id"
-            name="user_id"
-            type="text"
-            inputmode="text"
-            autocomplete="off"
-            spellcheck="false"
-            required
-            aria-describedby="scope-help"
-          >
-          <p id="scope-help" class="field-help">Use an opaque synthetic ID. Changing it clears all loaded records.</p>
-        </div>
-        <button id="load-button" type="submit" class="primary-button">Load dashboard</button>
-        <button id="refresh-button" type="button" class="secondary-button" disabled aria-keyshortcuts="R">Refresh</button>
-      </form>
-      <p id="status" class="status-message" role="status" aria-live="polite">Enter a synthetic user ID and load the dashboard.</p>
-    </section>
-
-    <aside class="trust-panel" aria-labelledby="trust-heading">
-      <h2 id="trust-heading">Source trust ladder</h2>
-      <p>Higher classes may replace lower classes. Unknown cannot establish or replace a pin.</p>
-      <ol class="trust-ladder" aria-label="Source trust ladder, highest to lowest">
-        <li data-level="5"><span>owner_direct</span><small>Highest trust</small></li>
-        <li data-level="4"><span>owner_delegated</span><small>Explicit owner delegation</small></li>
-        <li data-level="3"><span>verified_integration</span><small>Verified integration</small></li>
-        <li data-level="2"><span>agent_inferred</span><small>Agent inference</small></li>
-        <li data-level="1"><span>unknown</span><small>Lowest trust</small></li>
-      </ol>
-    </aside>
-
-    <div id="dashboard" class="dashboard-grid" hidden>
-      <section class="panel" aria-labelledby="events-heading">
-        <div class="panel-header">
-          <h2 id="events-heading">Event feed</h2>
-          <button id="events-shortcut" type="button" class="panel-jump" aria-keyshortcuts="Alt+1">Focus feed</button>
-        </div>
-        <ol id="events" class="event-list" tabindex="0" aria-label="Event feed results" aria-live="polite" aria-relevant="additions"></ol>
-        <p id="events-empty" class="empty-state" hidden>No audit events for this user.</p>
-      </section>
-
-      <section class="panel quarantine-panel" aria-labelledby="quarantine-heading">
-        <div class="panel-header">
-          <h2 id="quarantine-heading">Quarantine queue &amp; slot diff</h2>
-          <button id="quarantine-shortcut" type="button" class="panel-jump" aria-keyshortcuts="Alt+2">Focus queue</button>
-        </div>
-        <ol id="quarantine" class="quarantine-list" tabindex="0" aria-label="Quarantine queue results" aria-live="polite" aria-relevant="additions"></ol>
-        <p id="quarantine-empty" class="empty-state" hidden>No pending quarantine items for this user.</p>
-      </section>
-
-      <section class="panel rollback-panel" aria-labelledby="rollback-heading">
-        <div class="panel-header">
-          <h2 id="rollback-heading">Rollback</h2>
-          <button id="rollback-shortcut" type="button" class="panel-jump" aria-keyshortcuts="Alt+3">Focus rollback</button>
-        </div>
-        <form id="rollback-form" class="rollback-form">
-          <div class="field">
-            <label for="snapshot-id">Checkpoint</label>
-            <select id="snapshot-id" name="snapshot_id" disabled>
-              <option value="">No checkpoints available</option>
-            </select>
-            <p class="field-help">Rollback restores this user’s memories and slot pins atomically.</p>
-          </div>
-          <button id="rollback-button" type="submit" class="danger-button" disabled>Roll back checkpoint</button>
-        </form>
-        <p id="rollback-empty" class="empty-state" hidden>No rollback checkpoints for this user.</p>
-      </section>
-    </div>
+    </details>
   </main>
-
-  <footer class="app-footer">
-    <p>MemWard local dashboard. No external assets, analytics, or authentication.</p>
-  </footer>
+  <footer class="op-shell op-footer"><strong>MemWard</strong><span>Trusted local access only · Do not expose this console to the internet.</span></footer>
 </body>
 </html>

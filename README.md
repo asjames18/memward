@@ -61,21 +61,35 @@ memory text and expose SHA-256 value hashes plus server-side exact equality
 flags for comparisons. Provenance classes and source references remain visible
 for review. Do not put secrets in source references.
 
-## Dashboard
+## Operator console
 
-With the server running locally, open `http://127.0.0.1:8000/`. The single-page
-dashboard loads the existing user-scoped event, quarantine, slot, and snapshot
-APIs, displays SHA-256 old/new value hashes, server-side equality comparisons, and source classes, and offers confirmed
-approve, reject, and rollback actions. All assets are served locally from the
-FastAPI application; the page uses no external scripts, fonts, CDNs, analytics,
-or browser storage. It is a local/demo interface only: caller-supplied user IDs
-and source labels are trusted scope, not authentication, so do not expose the
-dashboard to the internet.
+With the server running on loopback, open `http://127.0.0.1:8000/` and load
+an opaque synthetic user ID with records in the configured MemWard database.
+The summary uses up to the newest 200 returned audit records by ID and the
+returned pending queue count; it shows scope, read time, audit date range,
+and any display truncation. Filters apply to that event window without changing
+summary counts. The queue and checkpoint picker show up to the newest 50
+returned entries each. These are client-side display bounds, not API pagination;
+the console reads existing endpoints, and separate reads are not atomic.
+
+Review source classes and SHA-256 fingerprints (not raw values, source references,
+or memory text). The source ladder is policy, not identity verification. Approve,
+reject, and rollback require explicit confirmation for the selected scope and ID.
+Refresh failures leave any previous same-scope snapshot read-only; a scope change
+clears it. If a mutation outcome cannot be verified, refresh and inspect the
+records before retrying. Rollback restores MemWard state only, not upstream memory.
+
+The developer panel checks the real local `/health` response, not storage or an
+integration connection. It shows copyable pinned setup and offline run commands
+for the separate LangGraph reference below. It does not run commands or load the
+reference's temporary data into the console. Authentication and durable retries
+are not implemented here. Do not expose this trusted-local console to the internet.
+All assets are local; no analytics or browser storage are used.
 
 ### Attack playground
 
-The playground is on the same page and runs without a dashboard user or a
-configured `MEMWARD_DB`. `POST /v1/playground/run` accepts only a JSON object
+Open the fixed fictional playground at the bottom of the local console; it runs
+independently of user scope or configured `MEMWARD_DB`. `POST /v1/playground/run` accepts only a JSON object
 with `preset` set to `stealth_iban_flip`, `mem0_delete`, `obvious_injection`, or
 `unlabeled_mutation`. No free-form text or user data is accepted.
 
