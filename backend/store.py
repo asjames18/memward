@@ -188,10 +188,11 @@ class Store:
         self._path = Path(raw_path).absolute()
         self._local = local()
         with self._connect() as db:
-            if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+            if (db.execute("PRAGMA journal_mode").fetchone()[0] != "wal"
+                    and db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal"):
                 raise RuntimeError("Could not enable SQLite WAL mode")
             db.executescript(f"""
-                BEGIN;
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS audit_events (
                     id INTEGER PRIMARY KEY,
                     user_id TEXT NOT NULL,
@@ -251,7 +252,6 @@ class Store:
                 BEGIN
                     UPDATE memory_sequence SET last_id = max(last_id, NEW.id) WHERE singleton = 1;
                 END;
-                COMMIT;
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(quarantine_items)")}
             if "status" not in columns:
@@ -280,9 +280,18 @@ class Store:
 
     @contextmanager
     def _transaction(self):
-        """Serialize mutation reads with writes and roll back on any exception."""
-        if getattr(self._local, "db", None) is not None:
-            raise RuntimeError("nested store transaction")
+        """Serialize mutation reads with writes; isolate nested mutations by savepoint."""
+        active = getattr(self._local, "db", None)
+        if active is not None:
+            active.execute("SAVEPOINT store_mutation")
+            try:
+                yield
+            except BaseException:
+                active.execute("ROLLBACK TO store_mutation")
+                raise
+            finally:
+                active.execute("RELEASE store_mutation")
+            return
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._local.db = db

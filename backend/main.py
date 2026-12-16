@@ -417,10 +417,17 @@ class _DeferredASGIApp:
             )
         with self._lock:
             if self._app is None:
-                db_path = os.getenv("MEMWARD_DB", "")
-                self._app = create_app(
-                    store=Store(db_path) if db_path else None
-                )
+                mode = os.getenv("MEMWARD_MODE")
+                if mode == "trusted-local" and not any(
+                    name.startswith("MEMWARD_PILOT_") for name in os.environ
+                ):
+                    self._app = create_app()
+                elif mode == "pilot":
+                    from backend.pilot import create_pilot
+                    self._app = create_pilot()
+                else:
+                    from backend.pilot import unavailable
+                    self._app = unavailable
         await self._app(scope, receive, send)
 
 
