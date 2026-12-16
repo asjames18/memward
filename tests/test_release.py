@@ -89,7 +89,7 @@ class PrivacySerializationTests(unittest.TestCase):
         body.update(overrides)
         return self.client.post("/v1/memories/write", json=body)
 
-    def test_redact_allow_and_quarantine_serialization_withhold_raw_private_text(self):
+    def test_only_trusted_redact_response_returns_sanitized_candidate(self):
         # An arbitrary marker that the deterministic screen does not recognize.
         allowed = self.write(text=f"Private note {self.marker}")
         self.assertEqual(allowed.status_code, 200)
@@ -98,8 +98,8 @@ class PrivacySerializationTests(unittest.TestCase):
 
         redacted = self.write(text=f"Private note {self.marker} for owner@example.com")
         self.assertEqual(redacted.json()["decision"], "redact")
-        self.assertNotIn(self.marker, redacted.text)
-        self.assertIsNone(redacted.json()["redacted_text"])
+        self.assertNotIn("owner@example.com", redacted.text)
+        self.assertEqual(redacted.json()["redacted_text"], f"Private note {self.marker} for [REDACTED]")
 
         self.write(text="Payout email is owner@example.com.",
                    slot="email", slot_value="owner@example.com")
@@ -152,7 +152,9 @@ class PrivacySerializationTests(unittest.TestCase):
         self.assertNotIn("new_value", detail)
         self.assertNotIn("pinned_value", detail)
         self.assertEqual(detail["old_value_hash"], _hash(f"Private record {self.marker}"))
-        self.assertNotIn("new_value", detail)
+        self.assertIsNone(detail["new_value_hash"])
+        self.assertIsNone(detail["pinned_value_hash"])
+        self.assertIsNone(detail["old_value_matches_new"])
         self.assertEqual(detail["old_source_class"], "owner_direct")
         self.assertEqual(detail["new_source_class"], "owner_direct")
         self.assertIsNone(self.store.get_memory("alice", memory_id))
@@ -196,12 +198,12 @@ class PrivacySerializationTests(unittest.TestCase):
             rejected.json()["quarantine_id"], user_id="alice")
         self.assertEqual(raw["status"], "rejected")
 
-    def test_inspect_serialization_withholds_even_detected_redacted_text(self):
+    def test_unconfigured_inspect_withholds_candidate(self):
         response = self.client.post(
             "/v1/inspect", json={"text": f"Private note {self.marker} owner@example.com"}
         )
         self.assertEqual(response.status_code, 200)
-        self.assertIn(response.json()["decision"], ("redact", "quarantine", "block"))
+        self.assertEqual(response.json()["decision"], "quarantine")
         self.assertNotIn(self.marker, response.text)
         self.assertIsNone(response.json()["redacted_text"])
 
@@ -224,9 +226,15 @@ class PublicDemoTests(unittest.TestCase):
             with self.subTest(preset=preset):
                 response = self.client.post("/v1/playground/run", json={"preset": preset})
                 self.assertEqual(response.status_code, 200)
-                proof = response.json()["protected"]
+                body = response.json()
+                proof = body["protected"]
                 self.assertTrue(proof["state_unchanged"])
                 self.assertEqual(response.headers.get("cache-control"), "no-store")
+                if preset == "stealth_iban_flip":
+                    self.assertEqual(proof["before"]["pins"][0]["value"], "GB00DEMO00000000000001")
+                    self.assertEqual(proof["after"], proof["before"])
+                    self.assertEqual(body["unprotected"]["after"]["memories"][0]["value"],
+                                     "GB00DEMO00000000000002")
 
     def test_demo_does_not_expose_dashboard_or_general_apis(self):
         for method, path in (

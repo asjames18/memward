@@ -413,12 +413,9 @@ class WriteApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertEqual(body["decision"], "redact")
-        # The API intentionally withholds candidate/redacted text from callers.
-        self.assertIsNone(body["redacted_text"])
+        self.assertEqual(body["redacted_text"], "Contact [REDACTED] about the account.")
         self.assertEqual(self.store.get_memory("alice", body["memory_id"])["text"],
-                         "Contact [REDACTED] about the account.")
-        memory = self.store.get_memory("alice", body["memory_id"])
-        self.assertEqual(memory["text"], "Contact [REDACTED] about the account.")
+                         body["redacted_text"])
 
     def test_health_and_inspect_endpoints_still_work(self):
         self.assertEqual(self.client.get("/health").status_code, 200)

@@ -15,7 +15,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
-from backend.engine import Inspection, Text, Verdict, inspect_memory
+from backend.engine import Inspection, Text, Verdict, inspect_memory, screen
 from backend.gate import SlotGate
 from backend.playground import PlaygroundRequest, run_playground
 from backend.store import (
@@ -79,6 +79,17 @@ def _require_store(request: Request) -> Store:
     if store is None:
         raise HTTPException(status_code=503, detail="Store is not configured.")
     return store
+
+
+def _trusted_redaction(decision: str, candidate: str | None, original: str) -> str | None:
+    """Expose only the verified deterministic replacement on trusted-local routes."""
+    if decision != "redact":
+        return None
+    if isinstance(candidate, str) and candidate.strip() and candidate != original:
+        expected = screen(original)
+        if expected.decision == "redact" and candidate == expected.text:
+            return candidate
+    raise HTTPException(status_code=500, detail="Memory redaction could not be verified.")
 
 
 def _value_hash(value: object) -> str | None:
@@ -213,10 +224,7 @@ def create_app(
             body, client=request.app.state.classifier,
             api_key=os.getenv("FIREWORKS_API_KEY", ""), model=os.getenv("FIREWORKS_MODEL", ""),
         )
-        # Redacted text is intentionally withheld from the API. A redact verdict
-        # is a fail-closed result for callers; they cannot accidentally forward
-        # or persist raw memory text returned by this service.
-        verdict = verdict.model_copy(update={"redacted_text": None})
+        verdict.redacted_text = _trusted_redaction(verdict.decision, verdict.redacted_text, body.text)
         return TimedVerdict(
             **verdict.model_dump(), latency_ms=round((perf_counter() - start) * 1000, 3)
         )
@@ -243,9 +251,7 @@ def create_app(
             categories=list(outcome.categories), reason=outcome.reason,
             slot=outcome.slot, slot_status=outcome.slot_status,
             source_class=outcome.source_class,
-            # No redacted candidate text is returned over the API. Internal
-            # storage still persists the exact redacted value when applicable.
-            redacted_text=None,
+            redacted_text=_trusted_redaction(outcome.decision, outcome.redacted_text, body.text),
             memory_id=outcome.memory_id, quarantine_id=outcome.quarantine_id,
         )
 

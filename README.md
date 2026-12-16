@@ -48,17 +48,18 @@ python -m unittest discover -s tests -v
 `POST /v1/inspect` accepts `text` and optional `existing_memories`, an array of up
 to 10 `{ "id": "caller-id", "text": "memory text" }` objects. Text fields are
 limited to 8,192 characters. An `allow` permits the original candidate; `redact`
-permits only `redacted_text`. Do not persist a `quarantine` or `block` result.
+permits only a nonempty, changed `redacted_text`. Do not persist a `quarantine`
+or `block` result.
 `latency_ms` measures server-side inspection, including Stage 2 if used, not HTTP
 transport or request validation. `/health` is a liveness check, not a provider check.
 
-**Response privacy:** the public HTTP API intentionally withholds candidate,
-quarantine, and `redacted_text` memory text. `redact` is therefore a fail-closed
-verdict: internal SQLite keeps the exact redacted value when the write path uses
-it, but callers cannot receive or accidentally forward raw text. Quarantine and
-consolidation API views expose SHA-256 value hashes plus a server-side equality
-comparison, not old/new memory values. Provenance classes and source references
-remain visible for review. Do not put secrets in source references.
+**Response privacy:** trusted-local inspect and write responses never echo the
+original candidate. Only `redact` returns the sanitized replacement, and a
+successful redacted write stores that exact text. The separate synthetic demo
+exposes neither route. Quarantine lists and consolidation events omit raw
+memory text and expose SHA-256 value hashes plus server-side exact equality
+flags for comparisons. Provenance classes and source references remain visible
+for review. Do not put secrets in source references.
 
 ## Dashboard
 
@@ -104,7 +105,8 @@ env -u MEMWARD_DB -u FIREWORKS_API_KEY -u FIREWORKS_MODEL \
 
 `backend.demo_main.demo_app` serves only `/health`, `/`, the three demo assets,
 and `POST /v1/playground/run` for the four fixed synthetic presets. Each run
-creates and discards a temporary synthetic SQLite store. Errors are generic.
+creates and discards a temporary synthetic SQLite store. Its before/after
+comparison shows literal fictional values, never private records. Errors are generic.
 A public deployment requires explicit owner approval and security review; this
 repository does not create a domain, tunnel, reverse proxy, paid resource, or
 public URL. If a trusted local backend is needed, keep its single API key and
@@ -115,7 +117,8 @@ production authentication or multi-user infrastructure.
 
 `pyproject.toml` packages the `memward` SDK from `sdk/memward`. After
 `python -m pip install -e .` (or with `PYTHONPATH=sdk` from a source checkout),
-use the synchronous client against a running MemWard server:
+use the synchronous client against the trusted-local MemWard API (not the
+playground-only demo):
 
 ```python
 from memward import MemWardClient
@@ -141,13 +144,14 @@ delete endpoint. Results are dataclasses with `decision`, `risk_score`,
 
 The client fails closed: for `inspect` and `write`, timeouts, network errors,
 non-200 responses, malformed JSON or schema, unknown decisions, and a `redact`
-verdict without changed `redacted_text` return `decision="quarantine"`
+verdict without a nonempty, changed `redacted_text` return `decision="quarantine"`
 (`fail_closed=True`, no IDs) instead of raising or allowing. For `delete`, only
 a validated 200 `deleted` response for the requested memory returns
 `allowed=True`; 403 is `refused`, 404 is `not_found`, and all other failures
 return `allowed=False`. Invalid local arguments raise `ValueError` before a
 request is sent. Persist only `allow` (original text) or `redact`
-(`redacted_text`); never persist `quarantine` or `block`.
+(`redacted_text`); never persist `quarantine` or `block`. A failed or invalid
+write response prevents forwarding; it does not undo a server-side commit.
 
 The generic adapter gates an existing store:
 
@@ -320,9 +324,11 @@ Bind locally rather than exposing this service.
   `source_ref`. Unknown trust or trust below either the memory's source or
   the current pin for its declared slot returns `403` (`consolidation_refused`).
   A permitted delete removes only the memory row; it leaves the pin intact.
-  Events show the safe old value, `new_value: null`, both source classes, and
-  the current pin comparison when present. Overwrites use the existing write
-  route and its slot guard, not DELETE. Explicit quarantine approval remains
+  The delete event's `mutation` shows `old_value_hash`, `new_value_hash: null`,
+  `old_value_matches_new: null` (no replacement), and `pinned_value_hash` when
+  a pin is present, alongside the source classes. It does not return old/new
+  memory values. Overwrites use the existing write route and its slot guard,
+  not DELETE. Explicit quarantine approval remains
   the existing review override.
 - `GET /v1/snapshots/{user_id}` lists existing checkpoint IDs; it does not
   create a snapshot or return the payload. Writes, approvals that apply a
