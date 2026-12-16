@@ -24,6 +24,46 @@ const REQUIRED_CHAPTERS = [
   "console_quarantine", "console_rollback", "scope_evidence", "scope_next",
 ];
 
+// LangGraph route names use URL path hyphens, while the strict evidence
+// verifier and downstream checks use canonical underscore keys.
+const EVIDENCE_STEP_KEYS = Object.freeze({
+  reset: "reset",
+  seed: "seed",
+  unprotected: "unprotected",
+  "protected-update": "protected_update",
+  "protected-delete": "protected_delete",
+  readback: "readback",
+  "owner-correction": "owner_correction",
+  "replay-correction": "replay_correction",
+  "full-demo": "full_demo",
+});
+
+function evidenceStepKey(routeStep) {
+  if (!Object.prototype.hasOwnProperty.call(EVIDENCE_STEP_KEYS, routeStep)) {
+    throw new Error(`Unknown LangGraph evidence step: ${routeStep}`);
+  }
+  return EVIDENCE_STEP_KEYS[routeStep];
+}
+
+function canonicalizeLanggraphCaptures(evidence) {
+  if (!evidence || typeof evidence !== "object"
+      || !evidence.captures || typeof evidence.captures !== "object"
+      || !evidence.captures.langgraph || typeof evidence.captures.langgraph !== "object") {
+    throw new Error("Evidence must contain captures.langgraph");
+  }
+  const source = evidence.captures.langgraph;
+  const mapped = {};
+  for (const [routeStep, capture] of Object.entries(source)) {
+    const key = evidenceStepKey(routeStep);
+    if (Object.prototype.hasOwnProperty.call(mapped, key)) {
+      throw new Error(`Duplicate LangGraph evidence step: ${key}`);
+    }
+    mapped[key] = capture;
+  }
+  evidence.captures.langgraph = mapped;
+  return evidence;
+}
+
 function requireEnv(name) {
   const value = process.env[name];
   if (!value) throw new Error(`Missing required environment variable: ${name}`);
@@ -203,10 +243,11 @@ async function main() {
       return { status, body, url: response.url() };
     };
     const captureStep = async (step, selector, pathname, expectedDomText) => {
+      const evidenceStep = evidenceStepKey(step);
       const capture = await clickPost(selector, pathname);
-      captures.langgraph[step] = capture;
-      check(`${step} HTTP 200`, capture.status === 200, `HTTP ${capture.status}`);
-      check(`${step} server-verified`, capture.body && capture.body.verified === true,
+      captures.langgraph[evidenceStep] = capture;
+      check(`${evidenceStep} HTTP 200`, capture.status === 200, `HTTP ${capture.status}`);
+      check(`${evidenceStep} server-verified`, capture.body && capture.body.verified === true,
         JSON.stringify(capture.body && capture.body.verified));
       await waitText("#live-status", `Step complete: ${step} verified.`, true);
       if (expectedDomText) await waitText("#result-summary", expectedDomText);
@@ -610,7 +651,11 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(`[s15-recorder] ${error.message}`);
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(`[s15-recorder] ${error.message}`);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { EVIDENCE_STEP_KEYS, evidenceStepKey, canonicalizeLanggraphCaptures };

@@ -317,6 +317,65 @@ class DemoHarnessStaticTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.verify_evidence(altered, ROOT)
 
+    def test_actual_producer_mapping_through_strict_verifier(self):
+        sample = _sample_evidence(self.captioning)
+        route_names = {
+            "protected_update": "protected-update",
+            "protected_delete": "protected-delete",
+            "owner_correction": "owner-correction",
+            "replay_correction": "replay-correction",
+            "full_demo": "full-demo",
+        }
+        sample["captures"]["langgraph"] = {
+            route_names.get(step, step): capture
+            for step, capture in sample["captures"]["langgraph"].items()
+        }
+        script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const recorder = require(process.argv[1]);
+assert.equal(recorder.evidenceStepKey('protected-update'), 'protected_update');
+assert.equal(recorder.evidenceStepKey('protected-delete'), 'protected_delete');
+assert.equal(recorder.evidenceStepKey('owner-correction'), 'owner_correction');
+assert.equal(recorder.evidenceStepKey('replay-correction'), 'replay_correction');
+assert.equal(recorder.evidenceStepKey('full-demo'), 'full_demo');
+assert.throws(() => recorder.evidenceStepKey('not-a-route'), /Unknown LangGraph evidence step/);
+const evidence = recorder.canonicalizeLanggraphCaptures(JSON.parse(fs.readFileSync(process.argv[2], 'utf8')));
+process.stdout.write(JSON.stringify(evidence));
+"""
+        with tempfile.TemporaryDirectory(prefix="memward-s15-mapping-", dir="/tmp") as directory:
+            source = Path(directory) / "route-evidence.json"
+            source.write_text(json.dumps(sample), encoding="utf-8")
+            node = subprocess.run(
+                ["node", "-e", script, str(ROOT / "docs/demo/record_demo.cjs"), str(source)],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(node.returncode, 0, node.stderr)
+            canonical = json.loads(node.stdout)
+            self.assertEqual(list(canonical["captures"]["langgraph"]),
+                             list(self.captioning.REQUIRED_LANGGRAPH_STEPS))
+            checks = self.captioning.verify_evidence(canonical, ROOT)
+            self.assertIn("langgraph protected_update HTTP 200", checks)
+            self.assertIn("langgraph full_demo HTTP 200", checks)
+
+            for step in self.captioning.REQUIRED_LANGGRAPH_STEPS:
+                with self.subTest(step=step):
+                    missing = json.loads(json.dumps(canonical))
+                    del missing["captures"]["langgraph"][step]
+                    with self.assertRaises(ValueError):
+                        self.captioning.verify_evidence(missing, ROOT)
+
+                    failed = json.loads(json.dumps(canonical))
+                    failed["captures"]["langgraph"][step]["status"] = 500
+                    failed["captures"]["langgraph"][step]["body"]["verified"] = False
+                    with self.assertRaises(ValueError):
+                        self.captioning.verify_evidence(failed, ROOT)
+
+            external = json.loads(json.dumps(canonical))
+            external["external_requests"] = ["https://example.invalid"]
+            with self.assertRaises(ValueError):
+                self.captioning.verify_evidence(external, ROOT)
+
     def test_record_seed_console_fixture_and_rollback_readback(self):
         from backend.main import create_app
         from backend.store import Store
