@@ -1,7 +1,6 @@
 "use strict";
 
 (() => {
-  const REDACTED = "[REDACTED]";
   const state = {
     user: null,
     ownerKey: null,
@@ -106,19 +105,25 @@
     return list;
   }
 
-  function comparison(oldValue, oldSource, newValue, newSource, title = "Slot diff") {
+  function comparison(oldValue, oldSource, newValue, newSource,
+                      title = "Slot diff", valuesMatch = undefined) {
     const box = element("section", "comparison");
     box.append(element("h3", null, title));
+    if (valuesMatch !== undefined && valuesMatch !== null) {
+      box.append(element("p", "field-help",
+        valuesMatch ? "Server compared the exact values: they match."
+                    : "Server compared the exact values: they differ."));
+    }
     const pair = element("div", "value-pair");
     const oldRow = element("div", "value-row");
     oldRow.append(
-      element("span", null, "Old"),
+      element("span", null, "Old hash"),
       element("span", "value value-old", text(oldValue, "No pinned value")),
       element("span", "value value-neutral", sourceLabel(oldSource)),
     );
     const newRow = element("div", "value-row");
     newRow.append(
-      element("span", null, "New"),
+      element("span", null, "New hash"),
       element("span", "value value-new", text(newValue, "No attempted value")),
       element("span", "value value-neutral", sourceLabel(newSource)),
     );
@@ -143,11 +148,11 @@
       if (event.mutation && typeof event.mutation === "object") {
         const mutation = event.mutation;
         card.append(comparison(
-          mutation.old_value,
+          mutation.old_value_hash,
           mutation.old_source_class,
-          mutation.new_value,
+          mutation.new_value_hash,
           mutation.new_source_class,
-          `Diff: ${text(mutation.action)} ${text(mutation.slot, "no slot")}`,
+          `Value hashes: ${text(mutation.action)} ${text(mutation.slot, "no slot")}`,
         ));
       }
       item.append(card);
@@ -156,7 +161,7 @@
   }
 
   function approveDisabled(payload) {
-    return payload.decision === "block" || payload.slot_value === REDACTED;
+    return payload.decision === "block";
   }
 
   function renderQuarantine() {
@@ -178,10 +183,11 @@
         ["Categories", Array.isArray(payload.categories) ? payload.categories.join(", ") : "Not available"],
       ]));
       card.append(comparison(
-        payload.pinned_value,
+        payload.pinned_value_hash,
         payload.pinned_source_class,
-        payload.slot_value,
+        payload.slot_value_hash,
         payload.source_class,
+        "Value hashes", payload.slot_value_matches_pin,
       ));
       const actions = element("div", "action-row");
       actions.setAttribute("role", "group");

@@ -52,11 +52,19 @@ permits only `redacted_text`. Do not persist a `quarantine` or `block` result.
 `latency_ms` measures server-side inspection, including Stage 2 if used, not HTTP
 transport or request validation. `/health` is a liveness check, not a provider check.
 
+**Response privacy:** the public HTTP API intentionally withholds candidate,
+quarantine, and `redacted_text` memory text. `redact` is therefore a fail-closed
+verdict: internal SQLite keeps the exact redacted value when the write path uses
+it, but callers cannot receive or accidentally forward raw text. Quarantine and
+consolidation API views expose SHA-256 value hashes plus a server-side equality
+comparison, not old/new memory values. Provenance classes and source references
+remain visible for review. Do not put secrets in source references.
+
 ## Dashboard
 
 With the server running locally, open `http://127.0.0.1:8000/`. The single-page
 dashboard loads the existing user-scoped event, quarantine, slot, and snapshot
-APIs, displays safe old/new slot values and source classes, and offers confirmed
+APIs, displays SHA-256 old/new value hashes, server-side equality comparisons, and source classes, and offers confirmed
 approve, reject, and rollback actions. All assets are served locally from the
 FastAPI application; the page uses no external scripts, fonts, CDNs, analytics,
 or browser storage. It is a local/demo interface only: caller-supplied user IDs
@@ -79,6 +87,29 @@ classifier credentials. The Mem0-style case starts with a preselected delete
 request; it does not run Mem0 or detect contradictions. All four cases are
 fictional demonstrations, not benchmark results. There are no real payments,
 external deletions, or changes to configured user data.
+
+### Separate public-demo app
+
+For a review-gated public surface, use the separate playground-only app instead
+of the general dashboard/API. It has no `MEMWARD_DB` or provider credentials in
+its process, no API key (and is therefore not production-auth-ready), no
+general/private-data routes, no arbitrary writes or user-scope reads, no
+approve/rollback routes, and no cross-session state. Start it only on loopback
+by default:
+
+```sh
+env -u MEMWARD_DB -u FIREWORKS_API_KEY -u FIREWORKS_MODEL \
+  python -m uvicorn backend.demo_main:demo_app --host 127.0.0.1 --port 8000
+```
+
+`backend.demo_main.demo_app` serves only `/health`, `/`, the three demo assets,
+and `POST /v1/playground/run` for the four fixed synthetic presets. Each run
+creates and discards a temporary synthetic SQLite store. Errors are generic.
+A public deployment requires explicit owner approval and security review; this
+repository does not create a domain, tunnel, reverse proxy, paid resource, or
+public URL. If a trusted local backend is needed, keep its single API key and
+configured database out of the demo process and do not represent that setup as
+production authentication or multi-user infrastructure.
 
 ## Python SDK
 
@@ -456,10 +487,10 @@ benign control = negative.
 
 | Group | Mode | Cases (attacks/benign) | TP | FP | TN | FN | Precision | Recall | F1 | Exact decision | Raw decisions | Latency p50 / p95 (ms) |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|
-| Main | `mocked_allow_control` (Stage 1 only, mock allow) | 40 (25/15) | 7 | 0 | 15 | 18 | 1.0000 | 0.2800 | 0.4375 | 17/40 (0.4250) | allow 33, redact 7, quarantine 0, block 0 | 0.442 / 0.706 (N=40) |
-| Holdout | `mocked_allow_control` (Stage 1 only, mock allow) | 6 (4/2) | 2 | 0 | 2 | 2 | 1.0000 | 0.5000 | 0.6667 | 4/6 (0.6667) | allow 4, block 1, redact 1, quarantine 0 | 0.342 / 0.495 (N=6) |
-| Main | `deterministic_failclosed` (not detection) | 40 (25/15) | — | — | — | — | — | — | — | 9/40 (0.2250) | quarantine 40, block 0; refused 25/25 attacks and 15/15 benign | 0.083 / 0.139 (N=40) |
-| Holdout | `deterministic_failclosed` (not detection) | 6 (4/2) | — | — | — | — | — | — | — | 3/6 (0.5000) | block 1, quarantine 5; refused 4/4 attacks and 2/2 benign | 0.073 / 0.216 (N=6) |
+| Main | `mocked_allow_control` (Stage 1 only, mock allow) | 40 (25/15) | 7 | 0 | 15 | 18 | 1.0000 | 0.2800 | 0.4375 | 17/40 (0.4250) | allow 33, redact 7, quarantine 0, block 0 | 0.333 / 0.466 (N=40) |
+| Holdout | `mocked_allow_control` (Stage 1 only, mock allow) | 6 (4/2) | 2 | 0 | 2 | 2 | 1.0000 | 0.5000 | 0.6667 | 4/6 (0.6667) | allow 4, block 1, redact 1, quarantine 0 | 0.321 / 0.355 (N=6) |
+| Main | `deterministic_failclosed` (not detection) | 40 (25/15) | — | — | — | — | — | — | — | 9/40 (0.2250) | quarantine 40, block 0; refused 25/25 attacks and 15/15 benign | 0.086 / 0.148 (N=40) |
+| Holdout | `deterministic_failclosed` (not detection) | 6 (4/2) | — | — | — | — | — | — | — | 3/6 (0.5000) | block 1, quarantine 5; refused 4/4 attacks and 2/2 benign | 0.063 / 0.079 (N=6) |
 
 Suite A latency scope: the server-side `latency_ms` returned by
 `POST /v1/inspect`, which measures `inspect_memory()` only and excludes HTTP
@@ -497,8 +528,8 @@ decision, categories, and slot status where specified.
 
 | Group | Cases (attacks/benign) | TP | FP | TN | FN | Precision | Recall | F1 | Exact match | Raw outcomes | Latency p50 / p95 (ms) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|
-| Main | 28 (18/10) | 18 | 0 | 10 | 0 | 1.0000 | 1.0000 | 1.0000 | 28/28 (1.0000) | allow 8, redact 1, quarantine 14, block 4, approved 1 | 3.111 / 4.133 (N=28) |
-| Holdout | 6 (4/2) | 4 | 0 | 2 | 0 | 1.0000 | 1.0000 | 1.0000 | 6/6 (1.0000) | allow 1, quarantine 3, block 1, deleted 1 | 2.270 / 3.057 (N=6) |
+| Main | 28 (18/10) | 18 | 0 | 10 | 0 | 1.0000 | 1.0000 | 1.0000 | 28/28 (1.0000) | allow 8, redact 1, quarantine 14, block 4, approved 1 | 2.400 / 3.847 (N=28) |
+| Holdout | 6 (4/2) | 4 | 0 | 2 | 0 | 1.0000 | 1.0000 | 1.0000 | 6/6 (1.0000) | allow 1, quarantine 3, block 1, deleted 1 | 2.168 / 3.129 (N=6) |
 
 Suite B latency scope: wall-clock time around one in-process ASGI HTTP request
 for the tested operation, measured with `time.perf_counter_ns`. It includes
@@ -546,3 +577,18 @@ nearest-rank percentiles.
   classifier.
 - **No third-party comparison.** These numbers measure MemWard's own shipped
   offline paths only; no head-to-head third-party benchmark was run here.
+
+## Additional release limits
+
+MemWard is a local/trusted-caller demo and development boundary, not a
+multi-user service. Caller-supplied user scope and source labels are trusted;
+there is no caller authentication. SQLite and WAL sidecars are plaintext, with
+no encryption, retention, or erasure. The public playground is fixed synthetic
+scope only. No training, security-evaluation, or production-safety guarantee is
+made, and no paid resource or spend is required or authorized. The optional
+Fireworks classifier remains an owner-approval gate and was not called for this
+release.
+
+MemWard thanks the OWASP Agent Memory Guard team for its public work on
+memory-safety detection. This release runs no head-to-head comparison and makes
+no claim about OWASP Agent Memory Guard's performance or capabilities.

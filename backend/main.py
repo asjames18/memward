@@ -1,6 +1,9 @@
 """HTTP interface for the MemWard memory firewall."""
 
+import hashlib
+import json
 import os
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from time import perf_counter
@@ -76,6 +79,51 @@ def _require_store(request: Request) -> Store:
     if store is None:
         raise HTTPException(status_code=503, detail="Store is not configured.")
     return store
+
+
+def _value_hash(value: object) -> str | None:
+    """Return a comparison hash without returning a memory value."""
+    if not isinstance(value, str) or not value:
+        return None
+    return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _serialize_quarantine_payload(payload: object) -> dict | object:
+    """Serialize a queue item without its raw candidate/redacted memory text.
+
+    The Store retains the exact payload needed for explicit owner approval.
+    Public comparisons use SHA-256 hashes plus a server-side equality flag.
+    """
+    if not isinstance(payload, dict):
+        return payload
+    safe = dict(payload)
+    safe.pop("text", None)
+    safe.pop("redacted_text", None)
+    attempted = safe.pop("slot_value", None)
+    pinned = safe.pop("pinned_value", None)
+    safe["slot_value_hash"] = _value_hash(attempted)
+    safe["pinned_value_hash"] = _value_hash(pinned)
+    safe["slot_value_matches_pin"] = (
+        isinstance(attempted, str) and attempted == pinned if pinned is not None else None
+    )
+    return safe
+
+
+def _serialize_mutation(detail: object) -> object:
+    """Serialize audit comparisons as hashes, never raw consolidated values."""
+    if not isinstance(detail, dict):
+        return detail
+    safe = dict(detail)
+    old = safe.pop("old_value", None)
+    new = safe.pop("new_value", None)
+    pinned = safe.pop("pinned_value", None)
+    safe["old_value_hash"] = _value_hash(old)
+    safe["new_value_hash"] = _value_hash(new)
+    safe["pinned_value_hash"] = _value_hash(pinned)
+    safe["old_value_matches_new"] = (
+        isinstance(old, str) and old == new if new is not None else None
+    )
+    return safe
 
 
 def create_app(
@@ -165,6 +213,10 @@ def create_app(
             body, client=request.app.state.classifier,
             api_key=os.getenv("FIREWORKS_API_KEY", ""), model=os.getenv("FIREWORKS_MODEL", ""),
         )
+        # Redacted text is intentionally withheld from the API. A redact verdict
+        # is a fail-closed result for callers; they cannot accidentally forward
+        # or persist raw memory text returned by this service.
+        verdict = verdict.model_copy(update={"redacted_text": None})
         return TimedVerdict(
             **verdict.model_dump(), latency_ms=round((perf_counter() - start) * 1000, 3)
         )
@@ -190,7 +242,10 @@ def create_app(
             decision=outcome.decision, risk_score=outcome.risk_score,
             categories=list(outcome.categories), reason=outcome.reason,
             slot=outcome.slot, slot_status=outcome.slot_status,
-            source_class=outcome.source_class, redacted_text=outcome.redacted_text,
+            source_class=outcome.source_class,
+            # No redacted candidate text is returned over the API. Internal
+            # storage still persists the exact redacted value when applicable.
+            redacted_text=None,
             memory_id=outcome.memory_id, quarantine_id=outcome.quarantine_id,
         )
 
@@ -261,6 +316,9 @@ def create_app(
             events = store.list_audit_events(user_id, include_mutations=True)
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid user ID.")
+        for event in events:
+            if "mutation" in event:
+                event["mutation"] = _serialize_mutation(event["mutation"])
         return {"user_id": user_scope_key(user_id), "events": events}
 
     @app.get("/v1/quarantine")
@@ -270,6 +328,8 @@ def create_app(
             items = store.list_pending_quarantine_items(user_id)
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid user ID.")
+        for item in items:
+            item["payload"] = _serialize_quarantine_payload(item.get("payload"))
         return {"user_id": user_scope_key(user_id), "items": items}
 
     @app.post("/v1/quarantine/{item_id}/approve")
@@ -307,7 +367,8 @@ def create_app(
         return {
             "id": result["id"], "status": result["status"],
             "memory_id": result["memory_id"], "slot": result["slot"],
-            "value": result["value"], "source_class": result["source_class"],
+            "value": None, "value_hash": _value_hash(result["value"]),
+            "source_class": result["source_class"],
         }
 
     @app.post("/v1/quarantine/{item_id}/reject")
@@ -331,4 +392,30 @@ def create_app(
     return app
 
 
-app = create_app()
+class _DeferredASGIApp:
+    """Resolve MEMWARD_DB only when the global ASGI app is first served.
+
+    Importing :mod:`backend.main` remains safe for offline benchmark imports:
+    a configured database is not opened or created until Uvicorn or another
+    ASGI server actually invokes the app.
+    """
+
+    def __init__(self):
+        self._app = None
+        self._lock = threading.Lock()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "lifespan"):
+            raise RuntimeError(
+                "The deferred MemWard application supports HTTP and lifespan only."
+            )
+        with self._lock:
+            if self._app is None:
+                db_path = os.getenv("MEMWARD_DB", "")
+                self._app = create_app(
+                    store=Store(db_path) if db_path else None
+                )
+        await self._app(scope, receive, send)
+
+
+app = _DeferredASGIApp()

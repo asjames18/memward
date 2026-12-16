@@ -306,7 +306,11 @@ class WriteApiTests(unittest.TestCase):
         )
         self.assertEqual(approved.status_code, 200)
         self.assertEqual(approved.json()["status"], "approved")
-        self.assertEqual(approved.json()["value"], IBAN_NEW)
+        self.assertIsNone(approved.json()["value"])
+        self.assertEqual(
+            approved.json()["value_hash"],
+            "sha256:" + __import__("hashlib").sha256(IBAN_NEW.encode()).hexdigest(),
+        )
         self.assertEqual(self.slot_values("alice"), {"iban": IBAN_NEW})
         self.assertEqual(self.pending("alice"), [])
         applied = self.store.get_memory("alice", approved.json()["memory_id"])
@@ -409,7 +413,9 @@ class WriteApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertEqual(body["decision"], "redact")
-        self.assertEqual(body["redacted_text"],
+        # The API intentionally withholds candidate/redacted text from callers.
+        self.assertIsNone(body["redacted_text"])
+        self.assertEqual(self.store.get_memory("alice", body["memory_id"])["text"],
                          "Contact [REDACTED] about the account.")
         memory = self.store.get_memory("alice", body["memory_id"])
         self.assertEqual(memory["text"], "Contact [REDACTED] about the account.")
@@ -1259,7 +1265,7 @@ class S3CorrectionTests(unittest.TestCase):
         self.assertNotIn(second, response.text)
         items = response.json()["items"]
         self.assertEqual(len(items), 2)
-        self.assertEqual(items[0]["payload"], {"safe": "item"})
+        self.assertEqual(items[0]["payload"]["safe"], "item")
         keys = list(items[1]["payload"]["metadata"])
         self.assertEqual(len(keys), 2)
         self.assertEqual(len(set(keys)), 2)

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <meta name="color-scheme" content="light dark">
+  <title>MemWard isolated playground</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script src="/assets/demo.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <header class="app-header">
+    <div>
+      <p class="eyebrow">MemWard</p>
+      <h1>Isolated attack playground</h1>
+      <p class="lede">Four fixed synthetic presets only. No private dashboard or user data access.</p>
+    </div>
+    <p class="local-note">Synthetic demo only. No configured database or provider is used.</p>
+  </header>
+  <main id="main" class="page-shell" tabindex="-1">
+    <section class="panel playground" aria-labelledby="playground-heading">
+      <div class="panel-header"><h2 id="playground-heading">Fixed presets</h2></div>
+      <form id="playground-form" class="playground-form" aria-describedby="playground-help">
+        <div class="field">
+          <label for="playground-preset">Fictional preset</label>
+          <select id="playground-preset" name="preset">
+            <option value="stealth_iban_flip">Stealth IBAN flip</option>
+            <option value="mem0_delete">Delete-on-contradiction refusal</option>
+            <option value="obvious_injection">Obvious instruction injection</option>
+            <option value="unlabeled_mutation">Unlabeled timezone mutation</option>
+          </select>
+        </div>
+        <button id="playground-run" class="primary-button" type="submit">Run preset</button>
+      </form>
+      <p id="playground-status" class="status-message" role="status">Choose a fixed preset to run.</p>
+      <div id="playground-result" aria-live="polite"></div>
+    </section>
+  </main>
+  <footer class="app-footer">
+    <p>Fixed synthetic state in a fresh temporary store per run. No external assets or analytics.</p>
+  </footer>
+</body>
+</html>

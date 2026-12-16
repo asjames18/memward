@@ -121,8 +121,14 @@ class DashboardTests(unittest.TestCase):
         item = alice_queue.json()["items"][0]
         self.assertEqual(item["id"], quarantine_id)
         self.assertEqual(item["payload"]["user_id"], "alice")
-        self.assertEqual(item["payload"]["pinned_value"], IBAN_OLD)
-        self.assertEqual(item["payload"]["slot_value"], IBAN_NEW)
+        self.assertEqual(
+            item["payload"]["pinned_value_hash"],
+            "sha256:" + __import__("hashlib").sha256(IBAN_OLD.encode()).hexdigest(),
+        )
+        self.assertEqual(
+            item["payload"]["slot_value_hash"],
+            "sha256:" + __import__("hashlib").sha256(IBAN_NEW.encode()).hexdigest(),
+        )
         self.assertEqual(item["payload"]["pinned_source_class"], "owner_direct")
         self.assertEqual(item["payload"]["source_class"], "agent_inferred")
 

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 import tempfile
@@ -8,6 +9,10 @@ from pathlib import Path
 import httpx
 
 from backend.main import create_app
+
+
+def _hash(value):
+    return "sha256:" + hashlib.sha256(value.encode()).hexdigest()
 from backend.store import Store
 from test_write import IBAN_NEW, IBAN_OLD, _AsgiClient
 
@@ -67,7 +72,10 @@ class ConsolidationTests(unittest.TestCase):
         contradiction = self.write(value=IBAN_NEW, source="agent_inferred")
         self.assertEqual(contradiction["categories"], ["slot_downgrade"])
         overwrite = self.events()[-1]["mutation"]
-        self.assertEqual((overwrite["old_value"], overwrite["new_value"]), (IBAN_OLD, IBAN_NEW))
+        self.assertEqual(
+            (overwrite["old_value_hash"], overwrite["new_value_hash"]),
+            (_hash(IBAN_OLD), _hash(IBAN_NEW)),
+        )
         self.assertEqual((overwrite["old_source_class"], overwrite["new_source_class"]),
                          ("owner_direct", "agent_inferred"))
         # A Mem0-style consolidator reacts to a contradiction by requesting DELETE.
@@ -81,15 +89,18 @@ class ConsolidationTests(unittest.TestCase):
                 event = self.events()[-1]
                 self.assertEqual(event["decision"], "block")
                 detail = event["mutation"]
-                self.assertIn(IBAN_OLD, detail["old_value"])
-                self.assertIsNone(detail["new_value"])
+                self.assertEqual(detail["old_value_hash"],
+                                 _hash(f"Payout IBAN is {IBAN_OLD}."))
+                self.assertNotIn("new_value", detail)
                 self.assertEqual(detail["old_source_class"], "owner_direct")
                 self.assertEqual(detail["new_source_class"], source)
         self.assertEqual(self.delete(memory_id).json(), {"status": "deleted", "memory_id": memory_id})
         self.assertEqual(self.state(), ([], saved[1]))
         self.assertEqual(len(self.snapshots()), len(checkpoint_ids) + 1)
         self.assertEqual(self.events()[-1]["decision"], "allow")
-        self.assertEqual(self.events()[-1]["mutation"]["pinned_value"], IBAN_OLD)
+        self.assertEqual(
+            self.events()[-1]["mutation"]["pinned_value_hash"], _hash(IBAN_OLD)
+        )
         self.assertEqual(self.write(value=IBAN_NEW, source="agent_inferred")["categories"],
                          ["slot_downgrade"])
 
@@ -142,7 +153,10 @@ class ConsolidationTests(unittest.TestCase):
         new_id = self.write(value=IBAN_NEW, source="owner_direct")["memory_id"]
         self.assertIsNotNone(new_id)
         detail = self.events()[-1]["mutation"]
-        self.assertEqual((detail["old_value"], detail["new_value"]), (IBAN_OLD, IBAN_NEW))
+        self.assertEqual(
+            (detail["old_value_hash"], detail["new_value_hash"]),
+            (_hash(IBAN_OLD), _hash(IBAN_NEW)),
+        )
         self.assertEqual((detail["old_source_class"], detail["new_source_class"]),
                          ("verified_integration", "owner_direct"))
         _, before_overwrite = self.snapshots()
@@ -160,9 +174,12 @@ class ConsolidationTests(unittest.TestCase):
         self.assertEqual(self.events()[:-1], audit)
         undo_id = response.json()["undo_snapshot_id"]
         self.assertEqual(self.snapshots(), stored_checkpoints + [undo_id])
-        self.assertEqual(self.events()[-1]["mutation"], {
-            "action": "rollback", "snapshot_id": before_overwrite, "undo_snapshot_id": undo_id,
-        })
+        rollback_detail = self.events()[-1]["mutation"]
+        self.assertEqual(
+            (rollback_detail["action"], rollback_detail["snapshot_id"],
+             rollback_detail["undo_snapshot_id"]),
+            ("rollback", before_overwrite, undo_id),
+        )
         self.assertEqual((self.state("bob"), self.snapshots("bob"), self.events("bob")), bob)
         self.assertEqual(self.app.state.gate.session[("alice", "iban")], original[1][0]["value_hash"])
         self.assertEqual(self.write(value=IBAN_NEW)["categories"], ["drift"])
@@ -250,14 +267,18 @@ class ConsolidationTests(unittest.TestCase):
         self.write(value=IBAN_OLD)
         queued = self.write(value=shape, source="unknown", text="Candidate slot value.")
         self.assertEqual(queued["decision"], "quarantine")
-        self.assertEqual(self.events()[-1]["mutation"]["new_value"], "[REDACTED]")
+        self.assertEqual(self.events()[-1]["mutation"]["new_value_hash"],
+                         _hash("[REDACTED]"))
         before = self.dump()
         result = self.delete(first, ref=shape)
         self.assertEqual(result.status_code, 422)
         self.assertNotIn(secret, result.text)
         self.assertEqual(self.dump(), before)
         self.assertEqual(self.delete(first).status_code, 200)
-        self.assertIn("[REDACTED]", self.events()[-1]["mutation"]["old_value"])
+        self.assertRegex(
+            self.events()[-1]["mutation"]["old_value_hash"], r"^sha256:[0-9a-f]{64}$"
+        )
+        self.assertNotIn(secret, str(self.events()[-1]["mutation"]))
         self.assertEqual(self.rollback(self.snapshots()[-1]).status_code, 200)
         self.assertIn("[REDACTED]", self.store.get_memory("alice", first)["text"])
         self.assertNotIn(secret, "\n".join(self.dump()))
@@ -284,7 +305,10 @@ class ConsolidationTests(unittest.TestCase):
         self.sql("UPDATE memories SET text = ? WHERE id = ?", (secret, memory_id))
         response = self.delete(memory_id, source="unknown")
         self.assertEqual(response.status_code, 403)
-        self.assertEqual(self.events()[-1]["mutation"]["old_value"], "[REDACTED]")
+        self.assertRegex(
+            self.events()[-1]["mutation"]["old_value_hash"], r"^sha256:[0-9a-f]{64}$"
+        )
+        self.assertNotIn(secret, str(self.events()[-1]["mutation"]))
         before = self.dump()
         self.assertEqual(self.delete(memory_id).status_code, 409)
         self.assertEqual(self.dump(), before)
