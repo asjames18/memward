@@ -32,9 +32,43 @@ valid `MEMWARD_MODE`; it never falls back from pilot to trusted-local.
   provider calls.
 - December 15, 2026 — S4 consolidation guard and rollback built in a fresh
   Fireworks Nexus Auto session and tested offline.
-- December 15, 2026 — S5 Python client, generic store adapter, and Mem0 shim
-  built in a fresh Fireworks Nexus Auto session and tested offline with
-  synthetic HTTP mocks and fake stores only.
+- December 15, 2026 — S5 Python client, thin generic store adapter, and
+  Mem0-compatible shim built with Fireworks Nexus Auto; the delete-target
+  correction was verified offline with synthetic HTTP mocks and fake stores.
+- December 15, 2026 — S6 offline benchmark suites and frozen held-out cases
+  built with Fireworks Nexus Auto; all runs used fictional fixtures and no
+  live classifier or network calls.
+- December 15, 2026 — S7 local operator dashboard built with Fireworks Nexus
+  Auto for scoped memory audit and review.
+- December 15, 2026 — S8 isolated fictional attack playground built with
+  Fireworks Nexus Auto; its protected path uses the real deterministic gate
+  and a temporary SQLite store, without invoking an external product.
+- December 15, 2026 — S9 local release preparation and SDK redaction
+  correction built with Fireworks Nexus Auto; `redact` requires a nonempty,
+  changed sanitized replacement.
+- December 15, 2026 — S10 offline demo and submission preparation built with
+  Fireworks Nexus Auto, with local assets and no public deployment or external
+  services.
+- December 15, 2026 — S11 real local LangGraph procurement reference and
+  persistence checks built with Fireworks Nexus Auto; reopened on-disk
+  LangGraph SQLite stores verified protected values and pins offline.
+- December 15, 2026 — S12 operator console built with Fireworks Nexus Auto
+  (reviewed December 16) for scoped summaries, quarantine review,
+  confirmation-bound rollback, and local setup guidance; it remains
+  trusted-local and unauthenticated.
+- December 16, 2026 — S13 isolated authenticated pilot built with Fireworks
+  Nexus Auto, adding bearer-principal scoping, provenance enforcement, durable
+  idempotency and retries, readback reconciliation, recovery, and paired SQLite
+  backup/restore; verified offline with fictional data.
+- December 16, 2026 — S14 offline held-out benchmarks built with Fireworks
+  Nexus Auto for the real LangGraph reference and authenticated pilot, with
+  frozen expectations, exact response/state checks, races, and recovery cases;
+  no live classifier or network calls.
+- December 16, 2026 — S15 local on-screen synthetic reference run tooling and
+  verification corrections built with Fireworks Nexus Auto. The
+  Playwright/Chromium recorder and FFmpeg assembly were tested offline with
+  synthetic frame events; the runtime and any captured synthetic demo are not
+  live Fireworks calls, and no browser-recorded demo is claimed here.
 
 ## Try it
 
@@ -860,6 +894,47 @@ writers, and production robustness are outside these results.
 - **No third-party comparison.** These numbers measure MemWard's own shipped
   offline paths only; no head-to-head third-party benchmark was run here.
 
+## Built here vs. borrowed
+
+MemWard adds the write-time provenance policy and verdicts, slot pins and
+trust ladder, SQLite-backed memory/audit/quarantine/checkpoint/rollback logic,
+trusted-local and playground APIs, authenticated pilot ledger and reconciler,
+Python SDK and adapters, operator console, local LangGraph procurement
+workflow, offline benchmark harnesses, and S15 local recording tooling. MemWard
+is not a fork of LangGraph, Mem0, or OWASP Agent Memory Guard, and does not
+present upstream components as its own work.
+
+MemWard uses the following external components under their own licenses:
+
+- **Python and SQLite:** Python 3.11+ and the Python standard library,
+  including `sqlite3` and `unittest`; SQLite for local stores, ledgers,
+  checkpoints, and temporary test/benchmark databases.
+- **LangGraph:** [LangGraph](https://github.com/langchain-ai/langgraph), from
+  LangChain, under the MIT License, provides the graph runtime for the optional
+  procurement reference and the SQLite store used by the isolated pilot. The
+  pinned optional environment also includes `langgraph-checkpoint-sqlite` for
+  SQLite-backed graph checkpoint support. LangGraph, its SQLite store, and its
+  checkpoint packages remain upstream works; MemWard's own rollback checkpoints
+  and pilot snapshots are separate MemWard SQLite logic.
+- **Runtime dependencies:** FastAPI, Pydantic, HTTPX, and Uvicorn, as declared
+  in `pyproject.toml`; setuptools for packaging.
+- **Recording tools:** Playwright controlling an installed Chromium browser,
+  with FFmpeg and ffprobe for local capture assembly and validation. These are
+  optional S15 recording tools, not runtime dependencies.
+- **Mem0:** a compatibility target only. The thin `Mem0Shim` wraps a
+  caller-supplied object; Mem0 is not a runtime dependency and no live Mem0
+  service is used by the offline tests or demo.
+
+The MIT License in this repository covers MemWard's original code only. It does
+not relicense, replace, or change the license terms of LangGraph, LangChain,
+SQLite, FastAPI, Pydantic, HTTPX, Uvicorn, setuptools, Playwright, Chromium,
+FFmpeg, Mem0, or any other upstream or third-party component.
+
+## License
+
+MemWard's original code is licensed under the MIT License. Copyright (c) 2026
+Antonio James. See [LICENSE](LICENSE) for the full text.
+
 ## Additional release limits
 
 The legacy trusted-local API trusts caller-supplied user scope and source labels
@@ -872,5 +947,6 @@ Fireworks classifier remains an owner-approval gate and was not called for this
 release.
 
 MemWard thanks the OWASP Agent Memory Guard team for its public work on
-memory-safety detection. This release runs no head-to-head comparison and makes
-no claim about OWASP Agent Memory Guard's performance or capabilities.
+memory-safety detection. MemWard makes no claim of code reuse from OWASP Agent
+Memory Guard and runs no head-to-head comparison; this release makes no claim
+about OWASP Agent Memory Guard's performance or capabilities.
