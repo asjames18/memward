@@ -916,6 +916,11 @@ MemWard uses the following external components under their own licenses:
   SQLite-backed graph checkpoint support. LangGraph, its SQLite store, and its
   checkpoint packages remain upstream works; MemWard's own rollback checkpoints
   and pilot snapshots are separate MemWard SQLite logic.
+- **AnyIO, Starlette, and LangSmith Python SDK:** AnyIO provides the pilot
+  request timeout for reading request bodies; Starlette provides HTTP request
+  and JSON response handling for the isolated pilot; and the LangSmith Python
+  SDK provides local tracing control for the LangGraph reference workflow,
+  with tracing disabled.
 - **Runtime dependencies:** FastAPI, Pydantic, HTTPX, and Uvicorn, as declared
   in `pyproject.toml`; setuptools for packaging.
 - **Recording tools:** Playwright controlling an installed Chromium browser,
