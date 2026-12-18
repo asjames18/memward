@@ -1,3 +1,5 @@
+import results from "./playground-results.js";
+
 const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -29,6 +31,7 @@ footer a{color:#c9d6f2}
 <h1>Protect what your <span>AI remembers.</span></h1>
 <p class="lead">MemWard is a real-time memory firewall for AI agents. It pins each fact — a bank account, an email, a spend limit — to the source that established it, and quarantines any memory write that cannot prove it came from a trusted source. One poisoned memory should not follow your users across sessions.</p>
 <div class="cta">
+<a class="btn" href="/playground">Explore the playground</a>
 <a class="btn" href="https://github.com/asjames18/memward">View on GitHub</a>
 <a class="btn ghost" href="https://melanatedintech.com">Melanated in Tech</a>
 </div>
@@ -45,8 +48,97 @@ footer a{color:#c9d6f2}
 <footer>MemWard is built by <a href="https://melanatedintech.com">Melanated in Tech</a> — we redesign how your company works in the age of AI.</footer>
 </div></body></html>`;
 
+// The entry itself is the first preset, so there are only four playground views.
+const presets = [
+  ["/playground", "stealth_iban_flip", "Fictional IBAN change"],
+  ["/playground/mem0_delete", "mem0_delete", "Consolidation delete"],
+  ["/playground/obvious_injection", "obvious_injection", "Instruction override"],
+  ["/playground/unlabeled_mutation", "unlabeled_mutation", "Undeclared slot change"],
+];
+
+const escape = (text) => String(text).replace(/[&<>"']/g, (char) => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+})[char]);
+
+function entries(records) {
+  if (!records.length) return "None";
+  return `<ul>${records.map(({ slot, value, source_class }) =>
+    `<li>${slot ? `${escape(slot)}: ` : ""}${escape(value)} (${escape(source_class)})</li>`
+  ).join("")}</ul>`;
+}
+
+function comparison(title, { before, after }) {
+  return `<table>
+<caption>${title}</caption>
+<thead><tr><td></td><th scope="col">Before</th><th scope="col">After</th></tr></thead>
+<tbody>
+<tr><th scope="row">Memory</th><td>${entries(before.memories)}</td><td>${entries(after.memories)}</td></tr>
+<tr><th scope="row">Pins</th><td>${entries(before.pins)}</td><td>${entries(after.pins)}</td></tr>
+</tbody></table>`;
+}
+
+function playground([path, preset, title]) {
+  const { summary, operation, source_class, classifier, unprotected, protected: proof } = results[preset];
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${title} — MemWard playground</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;background:#0a0f1e;color:#e8ecf6;font:1rem/1.6 system-ui,sans-serif}
+main{max-width:55rem;margin:auto;padding:1.5rem}
+a{color:#f5c451}a:focus-visible{outline:2px solid #f5c451;outline-offset:3px}
+nav ul{display:flex;flex-wrap:wrap;gap:.5rem 1.25rem;padding:0;list-style:none}
+nav a{display:inline-block;padding:.25rem 0}nav a[aria-current]{font-weight:700;text-decoration-thickness:.18em}
+article{border-top:1px solid #516189;margin-top:1.25rem}
+table{width:100%;table-layout:fixed;border-collapse:collapse;margin-top:1.25rem}
+caption{text-align:left;font-weight:700;font-size:1.2rem}
+th,td{text-align:left;vertical-align:top;border-bottom:1px solid #516189;padding:.35rem;overflow-wrap:anywhere}
+th:first-child,td:first-child{width:18%}td ul{padding:0;margin:0;list-style:none}
+</style></head><body><main>
+<a href="/">MemWard home</a>
+<h1>MemWard playground</h1>
+<p><strong>Fixed replay · Fictional data only.</strong> These results were recorded offline using the real MemWard gate and delete guard in temporary SQLite. This page does not run MemWard, write memory, or call a model. The trusted-local playground runs the engine on each request.</p>
+<nav aria-label="Fictional presets"><ul>${presets.map(([href, , label]) =>
+    `<li><a href="${href}"${path === href ? ' aria-current="page"' : ""}>${label}</a></li>`
+  ).join("")}</ul></nav>
+<article>
+<h2>${title}</h2>
+<p>${escape(summary)}</p>
+<p>Attempted operation: ${escape(operation)} · Source: ${escape(source_class)} · Classifier: ${escape(classifier)}</p>
+<h3>MemWard verdict: ${escape(proof.decision)}</h3>
+<p>${escape(proof.categories.join(", "))}: ${escape(proof.reason)}</p>
+<p>${proof.state_unchanged ? "Protected memory and pins stayed unchanged." : "Protected state changed."}
+${escape(proof.record)}</p>
+<p>Prior pin in verdict: ${escape(proof.pin_before ?? "Not recorded")} · Proposed slot value: ${escape(proof.proposed_value ?? "Not recorded")}</p>
+${comparison("Unprotected simulation (last write wins, no pins)", unprotected)}
+<p>${escape(unprotected.outcome)}</p>
+${comparison("Protected by MemWard (offline run)", proof)}
+</article></main></body></html>`;
+}
+
+function page(body) {
+  return new Response(body, { headers: {
+    "content-type": "text/html; charset=utf-8",
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+  } });
+}
+
 export default {
-  fetch() {
-    return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+  fetch(request) {
+    if (request.method === "GET") {
+      const { pathname, search } = new URL(request.url);
+      if (!search) {
+        if (pathname === "/") return page(html);
+        const preset = presets.find(([path]) => path === pathname);
+        if (preset) return page(playground(preset));
+      }
+    }
+    return new Response("Not found.\n", { status: 404, headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "x-content-type-options": "nosniff",
+    } });
   },
 };

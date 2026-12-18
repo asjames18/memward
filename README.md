@@ -163,6 +163,51 @@ public URL. If a trusted local backend is needed, keep its single API key and
 configured database out of the demo process and do not represent that setup as
 production authentication or multi-user infrastructure.
 
+### Hosted playground Worker (fixed replay, local preparation only)
+
+The existing landing Worker keeps its home page at `/` and links to
+`/playground`, which opens the fictional IBAN preset. The other three views are
+`/playground/mem0_delete`, `/playground/obvious_injection`, and
+`/playground/unlabeled_mutation`. Only these five pages accept GET; unknown
+paths, query inputs, non-GET methods, and local APIs return `404`.
+
+This is a **fixed replay**, not the local Python runtime or the separate demo
+app. The Worker renders sanitized before/after memory and pin comparisons and
+verdicts from a bundled snapshot. Offline generation runs the same four preset
+paths as the local playground, each with a fresh temporary SQLite store. The
+Worker never runs the engine or a model, accesses a backend or shared store,
+or accepts free-form input. It needs no bindings, secrets, or external assets.
+
+From the repo root, use an existing MemWard Python environment and Node.js
+22+ (no Wrangler or dependency install for these steps):
+
+```sh
+python -B -m landing.generate_playground
+python -B -m unittest discover -s tests -p 'test_landing_replay.py' -v
+node landing/worker.test.mjs
+node landing/preview.mjs
+```
+
+Review the generated diff in `landing/src/playground-results.js`. Tests compare
+it byte-for-byte with fresh offline output, check exact result parity, and
+exercise the Worker handler without a network. For manual local preview, open
+`http://127.0.0.1:8787/`, follow the playground link, and switch among all four
+presets. This loopback preview uses the same handler but is not a Cloudflare
+runtime or hosted test.
+
+**Owner gate — do not deploy as part of local preparation.** After explicit
+owner approval and review of the source, generated results, and local tests,
+the owner may run `wrangler deploy --config landing/wrangler.jsonc` from the
+repo root using their already authenticated Wrangler and existing Cloudflare
+account. Keep the existing custom-domain config; do not attach assets, secrets,
+bindings, a proxy, or a backend. After an approved deploy, the owner should
+manually confirm on `memward.melanatedintech.com` that the home and all four
+presets return `200`, the comparisons match the reviewed replay, and that
+`/unknown`, `/health`, `/v1/events`, `/v1/playground/run`, and a POST to `/playground`
+return `404`. If verification fails, stop and have the owner restore the
+previous Worker version. **No hosted deploy or verification has been performed
+for this playground.**
+
 ## Python SDK
 
 `pyproject.toml` packages the `memward` SDK from `sdk/memward`. After
