@@ -16,6 +16,7 @@
       <nav aria-label="Console sections">
         <a href="#quarantine-heading">Review</a>
         <a href="#events-heading">Activity</a>
+        <a href="#rollback-heading">Recovery</a>
         <a href="#integration-heading">Setup</a>
       </nav>
       <span class="environment">Local operator</span>
@@ -27,7 +28,8 @@
       <div class="overview-title">
         <p class="kicker">PROVENANCE CONTROL / OVERVIEW</p>
         <h1 id="overview-heading">Memory operations</h1>
-        <p>Review changes to pinned facts and see which source established or challenged them.</p>
+        <p class="overview-lead">Review changes to pinned facts and see which source established or challenged them.</p>
+        <p class="demo-shortcut"><a href="#playground-summary">Try the synthetic demo <span aria-hidden="true">↓</span></a><span>No scope needed</span></p>
       </div>
       <form id="scope-form" class="scope-controls" aria-describedby="scope-help">
         <label for="user-id">User scope</label>
@@ -35,7 +37,7 @@
         <button id="load-button" type="submit" class="op-primary">Load scope</button>
         <button id="refresh-button" type="button" disabled>Refresh</button>
       </form>
-      <p id="scope-help" class="op-note">Use an opaque synthetic ID. Scope selects records; it does not authenticate an operator.</p>
+      <p id="scope-help" class="op-note">Use an opaque synthetic ID. Scope selects local records; it does not authenticate or authorize an operator.</p>
     </section>
 
     <section class="op-panel summary-panel" aria-labelledby="summary-heading">
@@ -92,7 +94,7 @@
     </section>
 
     <section class="op-panel recovery-panel" aria-labelledby="rollback-heading">
-      <div><p class="kicker">04 / RECOVERY</p><h2 id="rollback-heading">Restore a checkpoint</h2>
+      <div><p class="kicker">04 / RECOVERY</p><h2 id="rollback-heading" tabindex="-1">Restore a checkpoint</h2>
         <p class="op-note">Restores this user’s MemWard memories and pins, not an upstream agent store. Pending items are not resolved by rollback.</p></div>
       <form id="rollback-form" class="recovery-form">
         <label for="snapshot-id">Checkpoint</label>
@@ -123,8 +125,8 @@ uv pip sync --python /tmp/memward-langgraph-venv/bin/python examples/langgraph/r
     </section>
 
     <details class="op-panel playground">
-      <summary>Fixed fictional playground</summary>
-      <p id="playground-help" class="op-note">This runs in a fresh temporary database, separate from the selected scope. It does not change user records or call a provider.</p>
+      <summary id="playground-summary">Fixed fictional playground <span class="status-chip" data-tone="warning">No scope needed</span></summary>
+      <p id="playground-help" class="op-note">Run a fictional preset to compare memory with and without the guard. The local engine runs in a fresh temporary database. It does not read or change scoped user records or call a provider.</p>
       <form id="playground-form" class="playground-form" aria-describedby="playground-help">
         <div class="field"><label for="playground-preset">Fictional preset</label>
           <select id="playground-preset" name="preset">
