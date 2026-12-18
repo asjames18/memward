@@ -373,6 +373,48 @@ the writes are not atomic across the two stores. The retry record and lockout
 are in memory, not durable across process restarts. Durable idempotency and
 reconciliation are outside this example.
 
+## Optional: offline Pydantic AI timezone reference (S19)
+
+A real Pydantic AI `Agent` runs one bound tool per step. Its `FunctionModel`
+returns fixed structured tool calls, not live inference. The host picks the
+handler and binds the fictional user, slot, provenance, and delete target;
+tool arguments can only supply the step's fixed timezone value, if any.
+
+The demo seeds `Europe/Paris` through MemWard's guarded API, then starts a
+fresh gate session for the owner correction to `Europe/Rome` (`allow`). A
+low-trust delete is refused (`consolidation_refused`), and a low-trust proposal
+for `Asia/Tokyo` is quarantined (`slot_downgrade`). It checks that the pin and
+memory rows are unchanged after each refusal, reopens the temporary SQLite
+store, and reports the persisted value, quarantine ID, and real audit events.
+
+From the repo root, create a separate Python 3.12 environment with `uv` and
+install the pinned optional dependency set (including `pydantic-ai-slim==2.82.0`,
+without provider extras):
+
+```sh
+uv venv --python 3.12 /tmp/memward-pydantic-ai-venv
+uv pip sync --python /tmp/memward-pydantic-ai-venv/bin/python examples/pydantic_ai/requirements.txt
+```
+
+Run the demo and integration tests offline after installation:
+
+```sh
+env -u MEMWARD_DB -u FIREWORKS_API_KEY -u FIREWORKS_MODEL \
+  PYDANTIC_AI_NO_VERSION_CHECK=1 PYDANTIC_AI_NO_BANNER=1 \
+  /tmp/memward-pydantic-ai-venv/bin/python -B -m examples.pydantic_ai.demo
+
+/tmp/memward-pydantic-ai-venv/bin/python -B -m unittest discover -s tests -p 'test_pydantic_ai_reference.py' -v
+```
+
+The demo requires the framework's update check to be disabled and refuses
+configured database or classifier settings. Requests use in-process ASGI,
+and the injected mock classifier transport rejects every request. The fixture
+stops on unexpected responses without retry or fallback. It uses no credentials,
+provider calls, or external tools, and cleans up its own temporary store. This
+is a deterministic policy smoke test, not production authentication or a
+live-model evaluation. Base test discovery skips the optional tests when
+Pydantic AI is not installed.
+
 ## Isolated authenticated pilot (S13)
 
 This separate **API-only** surface uses MemWard and the actual LangGraph SQLite
@@ -961,6 +1003,9 @@ MemWard uses the following external components under their own licenses:
   SQLite-backed graph checkpoint support. LangGraph, its SQLite store, and its
   checkpoint packages remain upstream works; MemWard's own rollback checkpoints
   and pilot snapshots are separate MemWard SQLite logic.
+- **Pydantic AI:** [Pydantic AI](https://github.com/pydantic/pydantic-ai), from
+  the Pydantic team under the MIT License, provides the optional S19 agent
+  runtime and deterministic `FunctionModel`.
 - **AnyIO, Starlette, and LangSmith Python SDK:** AnyIO provides the pilot
   request timeout for reading request bodies; Starlette provides HTTP request
   and JSON response handling for the isolated pilot; and the LangSmith Python
