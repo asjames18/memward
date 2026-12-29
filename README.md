@@ -1,8 +1,52 @@
 # MemWard
 
-MemWard is a write-time gate for AI agent memory. It pins each fact slot to the
-source that established it and quarantines any write that cannot prove trusted
-provenance. Verdicts are `allow`, `redact`, `quarantine`, or `block`.
+**MemWard pins each AI-agent fact to the trust level of the source that
+established it, and quarantines writes that can't match that trust.**
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
+![Tests: 211](https://img.shields.io/badge/tests-211%20passing-brightgreen.svg)
+
+**Live demo:** [memward.melanatedintech.com](https://memward.melanatedintech.com)
+— fixed fictional replay, no signup. Built by
+[Melanated in Tech](https://melanatedintech.com).
+
+## The 30-second version
+
+An owner sets a payout IBAN. Later, an agent — reading an untrusted email,
+webpage, or tool result — tries to replace it with a one-digit-changed
+account. A normal memory store saves the new value. MemWard quarantines the
+write: the fact was pinned by an owner-level source, and the update can't
+prove matching provenance. The original stays until a trusted source
+approves the change.
+
+Verdicts on every write: `allow`, `redact`, `quarantine`, or `block`.
+
+## The trust model, plainly
+
+MemWard does **not** verify that a writer is the owner. Your app
+authenticates users and labels each write with its source trust
+(`owner_direct` > `owner_delegated` > `verified_integration` >
+`agent_inferred` > `unknown`). MemWard enforces the ladder: a lower-trust
+write cannot overwrite or delete a fact pinned by a higher-trust source —
+it is quarantined for review instead.
+
+Open code, protected memory: the gate is inspectable open source; the facts it guards stay behind your app's authentication.
+
+Disclosed limit: if an attacker fully takes over the owner's authenticated
+account, their writes arrive owner-level. What MemWard stops is the far
+more common path — untrusted content (email, web, tool output) quietly
+rewriting what your agent remembers.
+
+## What's here
+
+- Deterministic slot-provenance gate (9 fact-slot types) — the hot path,
+  no model call required
+- Optional semantic classifier as an async reviewer (Layer 4, off by default)
+- Quarantine queue, audit log, snapshot rollback (MemWard state only)
+- Python SDK + adapters; LangGraph and Pydantic AI reference examples
+- 211 combined Python tests; offline benchmark suites with held-out cases
+  (Suite B slot provenance: 28/28 expected, 0 false positives)
 
 ## Setup
 
@@ -20,55 +64,7 @@ In explicit `trusted-local` mode, without `MEMWARD_DB`, `/health` and
 settings unset for offline use. The ASGI entry point refuses to start without a
 valid `MEMWARD_MODE`; it never falls back from pilot to trusted-local.
 
-## Nexus usage
-
-- December 15, 2026 — Day 1 firewall and HTTP endpoint built in a Nexus Auto
-  Codex session configured for Fireworks `nexus/auto`.
-- December 15, 2026 — Standalone SQLite storage and provenance slots built in a
-  Nexus Auto Codex session (Fireworks, model `auto`). No live classifier calls.
-- December 15, 2026 — S3 write path, deterministic slot-provenance gate, and
-  corrections built in Nexus Auto Codex sessions (Fireworks, model `auto`).
-  Classifier paths were exercised with mocked HTTP transports only; no live
-  provider calls.
-- December 15, 2026 — S4 consolidation guard and rollback built in a fresh
-  Fireworks Nexus Auto session and tested offline.
-- December 15, 2026 — S5 Python client, thin generic store adapter, and
-  Mem0-compatible shim built with Fireworks Nexus Auto; the delete-target
-  correction was verified offline with synthetic HTTP mocks and fake stores.
-- December 15, 2026 — S6 offline benchmark suites and frozen held-out cases
-  built with Fireworks Nexus Auto; all runs used fictional fixtures and no
-  live classifier or network calls.
-- December 15, 2026 — S7 local operator dashboard built with Fireworks Nexus
-  Auto for scoped memory audit and review.
-- December 15, 2026 — S8 isolated fictional attack playground built with
-  Fireworks Nexus Auto; its protected path uses the real deterministic gate
-  and a temporary SQLite store, without invoking an external product.
-- December 15, 2026 — S9 local release preparation and SDK redaction
-  correction built with Fireworks Nexus Auto; `redact` requires a nonempty,
-  changed sanitized replacement.
-- December 15, 2026 — S10 offline demo and submission preparation built with
-  Fireworks Nexus Auto, with local assets and no public deployment or external
-  services.
-- December 15, 2026 — S11 real local LangGraph procurement reference and
-  persistence checks built with Fireworks Nexus Auto; reopened on-disk
-  LangGraph SQLite stores verified protected values and pins offline.
-- December 15, 2026 — S12 operator console built with Fireworks Nexus Auto
-  (reviewed December 16) for scoped summaries, quarantine review,
-  confirmation-bound rollback, and local setup guidance; it remains
-  trusted-local and unauthenticated.
-- December 16, 2026 — S13 isolated authenticated pilot built with Fireworks
-  Nexus Auto, adding bearer-principal scoping, provenance enforcement, durable
-  idempotency and retries, readback reconciliation, recovery, and paired SQLite
-  backup/restore; verified offline with fictional data.
-- December 16, 2026 — S14 offline held-out benchmarks built with Fireworks
-  Nexus Auto for the real LangGraph reference and authenticated pilot, with
-  frozen expectations, exact response/state checks, races, and recovery cases;
-  no live classifier or network calls.
-- December 16, 2026 — S15 local on-screen synthetic reference run tooling and
-  verification corrections built with Fireworks Nexus Auto. The
-  Playwright/Chromium recorder and FFmpeg assembly were tested offline with
-  synthetic frame events; the runtime and any captured synthetic demo are not
-  live Fireworks calls, and no browser-recorded demo is claimed here.
+Build history (Fireworks Buildathon, Dec 2026) is kept in [docs/build-log.md](docs/build-log.md).
 
 ## Try it
 
