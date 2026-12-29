@@ -159,7 +159,7 @@ public URL. If a trusted local backend is needed, keep its single API key and
 configured database out of the demo process and do not represent that setup as
 production authentication or multi-user infrastructure.
 
-### Hosted playground Worker (fixed replay, local preparation only)
+### Hosted playground Worker (live fixed replay)
 
 The existing landing Worker keeps its home page at `/` and links to
 `/playground`, which opens the fictional IBAN preset. The other three views are
@@ -191,18 +191,9 @@ exercise the Worker handler without a network. For manual local preview, open
 presets. This loopback preview uses the same handler but is not a Cloudflare
 runtime or hosted test.
 
-**Owner gate — do not deploy as part of local preparation.** After explicit
-owner approval and review of the source, generated results, and local tests,
-the owner may run `wrangler deploy --config landing/wrangler.jsonc` from the
-repo root using their already authenticated Wrangler and existing Cloudflare
-account. Keep the existing custom-domain config; do not attach assets, secrets,
-bindings, a proxy, or a backend. After an approved deploy, the owner should
-manually confirm on `memward.melanatedintech.com` that the home and all four
-presets return `200`, the comparisons match the reviewed replay, and that
-`/unknown`, `/health`, `/v1/events`, `/v1/playground/run`, and a POST to `/playground`
-return `404`. If verification fails, stop and have the owner restore the
-previous Worker version. **No hosted deploy or verification has been performed
-for this playground.**
+**Live:** this fixed replay is deployed at [memward.melanatedintech.com](https://memward.melanatedintech.com) — home page plus the four fictional presets, no signup, no free-form input.
+
+**Owner gate for future deploys.** After explicit owner approval and review of the source, generated results, and local tests, the owner may run `wrangler deploy --config landing/wrangler.jsonc` from the repo root using their already authenticated Wrangler and existing Cloudflare account. Keep the existing custom-domain config; do not attach assets, secrets, bindings, a proxy, or a backend. After an approved deploy, the owner should manually confirm on `memward.melanatedintech.com` that the home and all four presets return `200`, the comparisons match the reviewed replay, and that `/unknown`, `/health`, `/v1/events`, `/v1/playground/run`, and a POST to `/playground` return `404`. If verification fails, stop and have the owner restore the previous Worker version.
 
 ## Python SDK
 
